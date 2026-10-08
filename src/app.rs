@@ -1,0 +1,168 @@
+use ratatui::DefaultTerminal;
+use std::io;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
+
+use crate::fans::FanTelemetry;
+use crate::metrics::MetricsCollector;
+use crate::processes::ProcessState;
+
+pub const TABS: [&str; 9] = [
+    "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "THERMALS", "FANS", "PROCESSES",
+];
+
+pub struct AppState {
+    pub running: bool,
+    pub tab: usize,
+    pub interval_ms: u64,
+    pub collector: MetricsCollector,
+    pub fans: FanTelemetry,
+    pub processes: ProcessState,
+    proc_tick: u64,
+    pub chip_name: String,
+    pub ecpu_cores: u8,
+    pub pcpu_cores: u8,
+    pub ecpu_label: String,
+    pub pcpu_label: String,
+    pub gpu_cores: u8,
+}
+
+impl AppState {
+    pub fn new(collector: MetricsCollector, interval_ms: u64) -> Self {
+        Self {
+            running: true,
+            tab: 0,
+            interval_ms,
+            collector,
+            fans: FanTelemetry::new(),
+            processes: ProcessState::new(),
+            proc_tick: 0,
+            chip_name: String::new(),
+            ecpu_cores: 0,
+            pcpu_cores: 0,
+            ecpu_label: "E".into(),
+            pcpu_label: "P".into(),
+            gpu_cores: 0,
+        }
+    }
+
+    pub fn run(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
+        let mut last = Instant::now();
+        while self.running {
+            t.draw(|f| crate::ui::draw(f, self))?;
+            let tick = Duration::from_millis(self.interval_ms);
+            let timeout = tick.saturating_sub(last.elapsed());
+            if event::poll(timeout)?
+                && let event = event::read()? {
+                    if let Event::Mouse(mouse) = event {
+                        if matches!(mouse.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
+                            let tab_area = ratatui::layout::Rect::new(0, 1, t.size()?.width, 3);
+                            if let Some(tab) = crate::ui::tab_at(mouse.column, mouse.row, tab_area) {
+                                self.tab = tab;
+                            }
+                        }
+                        continue;
+                    }
+                    let Event::Key(k) = event else { continue };
+                    // Filter typing captures all keys while active.
+                    if self.processes.filter_mode {
+                        match k.code {
+                            KeyCode::Esc => self.processes.filter_mode = false,
+                            KeyCode::Enter => self.processes.filter_mode = false,
+                            KeyCode::Backspace => {
+                                self.processes.filter.pop();
+                                self.processes.selected = 0;
+                            }
+                            KeyCode::Char(c) => {
+                                self.processes.filter.push(c);
+                                self.processes.selected = 0;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match k.code {
+                        KeyCode::Char('q') => self.running = false,
+                        KeyCode::Char('c')
+                            if k.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            self.running = false
+                        }
+                        KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
+                        KeyCode::BackTab => {
+                            self.tab = (self.tab + TABS.len() - 1) % TABS.len()
+                        }
+                        KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
+                        KeyCode::Left => {
+                            self.tab = (self.tab + TABS.len() - 1) % TABS.len()
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let i = (c as usize) - ('1' as usize);
+                            if i < TABS.len() {
+                                self.tab = i;
+                            }
+                        }
+                        KeyCode::Char('+') | KeyCode::Char('=') => {
+                            self.interval_ms = (self.interval_ms + 500).min(10000);
+                            self.collector
+                                .set_sample_interval((self.interval_ms / 2).max(250) as u32);
+                        }
+                        KeyCode::Char('-') => {
+                            self.interval_ms = self.interval_ms.saturating_sub(500).max(200);
+                            self.collector
+                                .set_sample_interval((self.interval_ms / 2).max(250) as u32);
+                        }
+                        KeyCode::Char('/') => {
+                            self.tab = TABS.iter().position(|t| *t == "PROCESSES").unwrap_or(self.tab);
+                            self.processes.filter_mode = true;
+                        }
+                        KeyCode::Enter => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.sort_mem = !self.processes.sort_mem;
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.move_sel(-1);
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.move_sel(1);
+                            }
+                        }
+                        KeyCode::Char('g') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.selected = 0;
+                            }
+                        }
+                        KeyCode::Char('G') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.selected = self.processes.view_len().saturating_sub(1);
+                            }
+                        }
+                        KeyCode::Esc => {
+                            self.processes.filter.clear();
+                            self.processes.selected = 0;
+                        }
+                        _ => {}
+                    }
+            }
+            if last.elapsed() >= tick {
+                self.collector.poll();
+                self.fans.poll();
+                // refresh_processes walks every process: expensive at 1Hz.
+                // Full rate only while watching it, background at ~1/5 rate.
+                self.proc_tick += 1;
+                let want = TABS[self.tab] == "PROCESSES";
+                if want || self.proc_tick % 5 == 0 {
+                    self.processes.refresh();
+                }
+                last = Instant::now();
+            }
+        }
+        self.collector.stop();
+        Ok(())
+    }
+}
