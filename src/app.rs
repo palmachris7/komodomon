@@ -8,8 +8,8 @@ use crate::fans::FanTelemetry;
 use crate::metrics::MetricsCollector;
 use crate::processes::ProcessState;
 
-pub const TABS: [&str; 9] = [
-    "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "THERMALS", "FANS", "PROCESSES",
+pub const TABS: [&str; 10] = [
+    "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "DISK", "THERMALS", "FANS", "PROCESSES",
 ];
 
 pub struct AppState {
@@ -156,7 +156,7 @@ impl AppState {
                 // Full rate only while watching it, background at ~1/5 rate.
                 self.proc_tick += 1;
                 let want = TABS[self.tab] == "PROCESSES";
-                if want || self.proc_tick % 5 == 0 {
+                if want || (TABS[self.tab] == "OVERVIEW" && self.proc_tick % 2 == 0) || self.proc_tick % 5 == 0 {
                     self.processes.refresh();
                 }
                 last = Instant::now();

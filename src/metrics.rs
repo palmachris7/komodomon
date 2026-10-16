@@ -48,6 +48,8 @@ pub struct SampleData {
     pub per_core: Vec<f32>,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
     pub net_ifaces: Vec<(String, f64, f64)>,
     pub mem: Option<crate::apple_mem::AppleMem>,
 }
@@ -71,6 +73,8 @@ pub struct MetricsHistory {
     pub gpu_temp: RingBuffer<f32>,
     pub net_rx: RingBuffer<f32>,
     pub net_tx: RingBuffer<f32>,
+    pub disk_read: RingBuffer<f32>,
+    pub disk_write: RingBuffer<f32>,
     pub per_core: Vec<RingBuffer<f32>>,
     pub core_count: usize,
     pub net_ifaces: Vec<(String, f64, f64)>,
@@ -97,6 +101,8 @@ impl MetricsHistory {
             gpu_temp: RingBuffer::new(cap),
             net_rx: RingBuffer::new(cap),
             net_tx: RingBuffer::new(cap),
+            disk_read: RingBuffer::new(cap),
+            disk_write: RingBuffer::new(cap),
             per_core: Vec::new(),
             core_count: 0,
             net_ifaces: Vec::new(),
@@ -135,6 +141,8 @@ impl MetricsHistory {
         self.gpu_temp.push(m.temp.gpu_temp_avg);
         self.net_rx.push(s.net_rx_bps.max(0.0) as f32);
         self.net_tx.push(s.net_tx_bps.max(0.0) as f32);
+        self.disk_read.push(s.disk_read_bps.max(0.0) as f32);
+        self.disk_write.push(s.disk_write_bps.max(0.0) as f32);
         self.net_ifaces = s.net_ifaces.clone();
         // Per-core sticky history (basitop logic): grow, never shrink.
         let n = s.per_core.len();
@@ -157,6 +165,8 @@ pub struct MetricsCollector {
     pub latest: Option<Metrics>,
     pub latest_per_core: Vec<f32>,
     pub latest_mem: Option<crate::apple_mem::AppleMem>,
+    pub disk_read_bps: f64,
+    pub disk_write_bps: f64,
     rx: mpsc::Receiver<SampleData>,
     interval_ms: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
@@ -180,6 +190,7 @@ impl MetricsCollector {
             let mut sys = System::new();
             sys.refresh_cpu_usage();
             let mut nets = sysinfo::Networks::new_with_refreshed_list();
+            let mut disks = sysinfo::Disks::new_with_refreshed_list();
             let mut prev_rx: u64 = nets.values().map(|d| d.total_received()).sum();
             let mut prev_tx: u64 = nets.values().map(|d| d.total_transmitted()).sum();
             thread::sleep(std::time::Duration::from_millis(200));
@@ -198,6 +209,11 @@ impl MetricsCollector {
                         let tx_bps = cur_tx.saturating_sub(prev_tx) as f64 / secs;
                         prev_rx = cur_rx;
                         prev_tx = cur_tx;
+                        disks.refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_io_usage());
+                        let (disk_read_bps, disk_write_bps) = disks.iter().fold((0.0, 0.0), |(read, write), disk| {
+                            let usage = disk.usage();
+                            (read + usage.read_bytes as f64 / secs, write + usage.written_bytes as f64 / secs)
+                        });
                         let mut ifaces: Vec<(String, f64, f64)> = nets
                             .iter()
                             .map(|(name, d)| {
@@ -207,7 +223,7 @@ impl MetricsCollector {
                         ifaces.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap_or(std::cmp::Ordering::Equal));
                         ifaces.truncate(8);
                         if tx
-                            .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, net_ifaces: ifaces, mem: crate::apple_mem::read() })
+                            .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, disk_read_bps, disk_write_bps, net_ifaces: ifaces, mem: crate::apple_mem::read() })
                             .is_err()
                         {
                             break;
@@ -222,6 +238,8 @@ impl MetricsCollector {
             latest: None,
             latest_per_core: Vec::new(),
             latest_mem: None,
+            disk_read_bps: 0.0,
+            disk_write_bps: 0.0,
             rx,
             interval_ms: interval,
             running,
@@ -236,6 +254,8 @@ impl MetricsCollector {
             self.latest = Some(s.metrics);
             self.latest_per_core = s.per_core;
             self.latest_mem = s.mem;
+            self.disk_read_bps = s.disk_read_bps;
+            self.disk_write_bps = s.disk_write_bps;
         }
     }
     pub fn stop(&mut self) {

@@ -14,18 +14,39 @@ fn hot_fallback(a: f32, b: f32) -> f32 {
 
 fn tab_rects(area: ratatui::layout::Rect) -> Vec<ratatui::layout::Rect> {
     let mut x = area.x;
-    TABS.iter()
-        .map(|tab| {
-            let width = tab.len() as u16 + 2;
-            let rect = ratatui::layout::Rect::new(x, area.y, width, area.height);
-            x = x.saturating_add(width + 2);
-            rect
-        })
-        .collect()
+    let mut y = area.y;
+    TABS.iter().map(|tab| {
+        let width = tab.len() as u16 + 2;
+        if x > area.x && x.saturating_add(width) > area.right() {
+            x = area.x;
+            y = y.saturating_add(1);
+        }
+        let rect = ratatui::layout::Rect::new(x, y, width.min(area.right().saturating_sub(x)), u16::from(y < area.bottom()));
+        x = x.saturating_add(width + 1);
+        rect
+    }).collect()
 }
 
 pub fn tab_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
     tab_rects(area).iter().position(|rect| rect.contains((x, y).into()))
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn hitboxes_match_visible_tabs_even_when_wrapped() {
+        for width in [24, 48, 120] {
+            let area = Rect::new(0, 1, width, 3);
+            for (index, rect) in tab_rects(area).iter().enumerate() {
+                if rect.width > 0 && rect.height > 0 {
+                    assert_eq!(tab_at(rect.x, rect.y, area), Some(index));
+                }
+            }
+        }
+    }
 }
 
 pub fn draw(f: &mut Frame, s: &AppState) {
@@ -42,7 +63,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         Span::raw(" "),
         Span::styled(s.chip_name.clone(), Style::new().fg(BRIGHT).bold()),
         Span::raw("  "),
-        Span::styled(" MONITORING ", Style::new().fg(ratatui::style::Color::Black).bg(DIM).bold()),
+        Span::styled(" LIVE ", Style::new().fg(crate::theme::COOL)),
     ]);
     f.render_widget(Paragraph::new(header), rows[0]);
 
@@ -66,10 +87,15 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             };
 
+            let card_height = if area.height >= 22 {
+                (area.height / 4).clamp(7, 14)
+            } else {
+                area.height / 2
+            };
             let rows = Layout::vertical([
-                Constraint::Length(7),
-                Constraint::Length(7),
-                Constraint::Min(7),
+                Constraint::Length(card_height),
+                Constraint::Length(card_height),
+                Constraint::Min(0),
             ]).split(area);
             let top = Layout::horizontal([
                 Constraint::Percentage(33),
@@ -85,7 +111,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let cpu_pct = m.cpu_usage_pct * 100.0;
             components::stat(f, top[0], "◉ CPU",
                 format!("{cpu_pct:.0}%"),
-                format!("E {:.0}%   P {:.0}%   {:.1} W", m.ecpu_usage.1 * 100.0, m.pcpu_usage.1 * 100.0, m.cpu_power));
+                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power));
             components::mini_history(f, top[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
             let gpu_pct = m.gpu_usage.1 * 100.0;
@@ -95,9 +121,9 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
-                Some(a) => components::stat(f, top[2], "▣ RAM",
-                    format!("{:.0}% used", a.used as f64 / a.total.max(1) as f64 * 100.0),
-                    format!("{:.1}/{:.1} GB · {}", a.used as f64 / 1e9, a.total as f64 / 1e9, a.pressure_str())), 
+                Some(a) => components::stat(f, top[2], "▣ MEMORY PRESSURE",
+                    a.pressure_str().to_uppercase(),
+                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct())), 
                 None => components::stat(f, top[2], "▣ RAM",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
                     format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9)),
@@ -130,23 +156,46 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     "fanless Mac".to_string());
             }
 
-            let charts = Layout::horizontal([
-                Constraint::Percentage(50), Constraint::Percentage(50),
-            ]).split(rows[2]);
-            let cpu_chart = components::panel("CPU · HISTORY");
-            let cpu_chart_inner = cpu_chart.inner(charts[0]);
-            f.render_widget(cpu_chart, charts[0]);
-            components::history(cpu_chart_inner, f.buffer_mut(), &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
-            let process_panel = components::panel("▤ PROCESSES");
-            let process_inner = process_panel.inner(charts[1]);
-            f.render_widget(process_panel, charts[1]);
-            let lines = s.processes.procs.iter().take(6).map(|p| {
-                Line::from(vec![
-                    Span::styled(format!("{:<16}", p.name.chars().take(16).collect::<String>()), Style::new().fg(BRIGHT)),
-                    Span::styled(format!(" {:>4.1}%", p.cpu), Style::new().fg(DIM)),
-                ])
-            }).collect::<Vec<_>>();
-            f.render_widget(Paragraph::new(lines), process_inner);
+            if rows[2].height >= 4 {
+                let sections = Layout::horizontal([
+                    Constraint::Length(if rows[2].width >= 100 { 48 } else { rows[2].width * 45 / 100 }),
+                    Constraint::Min(0),
+                ]).split(rows[2]);
+                let process_panel = components::panel("▤ PROCESSES · TOP CPU");
+                let process_inner = process_panel.inner(sections[0]);
+                f.render_widget(process_panel, sections[0]);
+                let name_width = process_inner.width.saturating_sub(13) as usize;
+                let mut lines = vec![Line::from(Span::styled(
+                    format!("{:<name_width$} {:>5} {:>5}", "NAME", "CPU", "MEM"), Style::new().fg(ACCENT),
+                ))];
+                lines.extend(s.processes.procs.iter().take(process_inner.height.saturating_sub(1) as usize).map(|p| {
+                    let name: String = p.name.chars().take(name_width).collect();
+                    Line::from(vec![
+                        Span::styled(format!("{name:<name_width$} "), Style::new().fg(BRIGHT)),
+                        Span::styled(format!("{:>4.0}% {:>4.0}M", p.cpu, p.mem_bytes as f64 / 1e6), Style::new().fg(DIM)),
+                    ])
+                }));
+                f.render_widget(Paragraph::new(lines), process_inner);
+
+                // Keep core-cluster history on the CPU detail tab.
+                let chart_rows = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(sections[1]);
+                let rx = h.net_rx.last().copied().unwrap_or(0.0);
+                let tx = h.net_tx.last().copied().unwrap_or(0.0);
+                let rate = |bps: f32| if bps >= 1e6 { format!("{:.1} MB/s", bps / 1e6) } else { format!("{:.0} KB/s", bps / 1e3) };
+                let rx_history = h.net_rx.to_vec();
+                let tx_history = h.net_tx.to_vec();
+                let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
+                let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
+                components::overview_chart(f, chart_rows[0], "NETWORK", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
+
+                let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
+                let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
+                let read_history = h.disk_read.to_vec();
+                let write_history = h.disk_write.to_vec();
+                let disk_io: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(read, write)| read + write).collect();
+                let disk_max = disk_io.iter().copied().fold(1.0f32, f32::max);
+                components::overview_chart(f, chart_rows[1], "DISK I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power);
+            }
         }
         "CPU" => {
             let load = sysinfo::System::load_average();
@@ -185,8 +234,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 ]),
                 v[0],
             );
+            let cluster_charts = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(v[1]);
+            components::overview_chart(f, cluster_charts[0], "E-CORES", format!("{:.0}%", m.ecpu_usage.1 * 100.0), &h.ecpu.to_vec(), 100.0, HistoryKind::Usage);
+            components::overview_chart(f, cluster_charts[1], "P-CORES", format!("{:.0}%", m.pcpu_usage.1 * 100.0), &h.pcpu.to_vec(), 100.0, HistoryKind::Usage);
             let buf = f.buffer_mut();
-            components::history(v[1], buf, &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
             let rest = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(v[2]);
             components::dual_gauge(
                 rest[0],
@@ -295,7 +346,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                         Span::styled(format!("↓ {}", fmt_rate(rx0)), Style::new().fg(BRIGHT).bold()),
                         Span::styled(format!("   ↑ {}", fmt_rate(tx0)), Style::new().fg(BRIGHT).bold()),
                     ]),
-                    Line::from(Span::styled("per-interface, no sudo · disk I/O needs powermetrics (later)", Style::new().fg(DIM))),
+                    Line::from(Span::styled("per-interface · no sudo required", Style::new().fg(DIM))),
                 ]),
                 v[0],
             );
@@ -318,6 +369,29 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             }
             f.render_widget(Paragraph::new(lines), v[2]);
         }
+        "DISK" => {
+            fn fmt_rate(bps: f64) -> String {
+                if bps >= 1_000_000.0 { format!("{:.1} MB/s", bps / 1_000_000.0) }
+                else if bps >= 1_000.0 { format!("{:.1} KB/s", bps / 1_000.0) }
+                else { format!("{bps:.0} B/s") }
+            }
+            let read = s.collector.disk_read_bps;
+            let write = s.collector.disk_write_bps;
+            let title = format!("DISK I/O  R {}  W {}", fmt_rate(read), fmt_rate(write));
+            let border = components::panel(&title);
+            let inner = border.inner(area);
+            f.render_widget(border, area);
+            let rows = Layout::vertical([Constraint::Length(2), Constraint::Min(4)]).split(inner);
+            f.render_widget(Paragraph::new(Line::from(vec![
+                Span::styled(format!("READ  {}", fmt_rate(read)), Style::new().fg(BRIGHT).bold()),
+                Span::styled(format!("    WRITE  {}", fmt_rate(write)), Style::new().fg(DIM)),
+            ])), rows[0]);
+            let read_history = h.disk_read.to_vec();
+            let write_history = h.disk_write.to_vec();
+            let combined: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(r, w)| r + w).collect();
+            let max = combined.iter().copied().fold(1.0f32, f32::max);
+            components::history(rows[1], f.buffer_mut(), &combined, max, HistoryKind::Power);
+        }
         "MEM" => {
             let am = s.collector.latest_mem.as_ref();
             let app_pct = am.map(|a| a.used as f64 / a.total.max(1) as f64 * 100.0).unwrap_or(0.0);
@@ -326,53 +400,36 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let inner = b.inner(area);
             f.render_widget(b, area);
             if let Some(m) = m {
-                let pct = h.ram_pct.last().copied().unwrap_or(0.0) / 100.0;
-                let v = Layout::vertical([Constraint::Length(3), Constraint::Percentage(50), Constraint::Min(4)]).split(inner);
+                let mut lines = Vec::new();
                 if let Some(a) = am {
-                    let g = |x: f64| format!("{x:.1}");
-                    f.render_widget(
-                        Paragraph::new(vec![
-                            Line::from(vec![
-                                Span::styled(format!("{:.1}% used", pct * 100.0), Style::new().fg(BRIGHT).bold()),
-                                Span::styled(format!("   {:.1}/{:.1} GB", a.used as f64 / 1e9, a.total as f64 / 1e9), Style::new().fg(DIM)),
-                                Span::styled(format!("   pressure {}", a.pressure_str()), Style::new().fg(
-                                    match a.pressure { 2 => crate::theme::WARM, 4 => crate::theme::HOT, _ => DIM }
-                                ).bold()),
-                            ]),
-                            Line::from(Span::styled(
-                                format!("app {}  wired {}  compressed {} GB", g(a.app as f64 / 1e9), g(a.wired as f64 / 1e9), g(a.compressed as f64 / 1e9)),
-                                Style::new().fg(DIM),
-                            )),
-                            Line::from(Span::styled(
-                                format!("cached {:.1} GB (reclaimable)   swap {:.1}/{:.1} GB", a.cached as f64 / 1e9, a.swap_used as f64 / 1e9, a.swap_total as f64 / 1e9),
-                                Style::new().fg(DIM),
-                            )),
-                        ]),
-                        v[0],
-                    );
+                    let gb = |bytes: u64| bytes as f64 / 1e9;
+                    let available = a.total.saturating_sub(a.used);
+                    let meter = |label: &str, value: u64, denominator: u64| {
+                        let pct = value as f64 / denominator.max(1) as f64;
+                        let filled = (pct.clamp(0.0, 1.0) * 12.0).round() as usize;
+                        Line::from(vec![
+                            Span::styled(format!("{label:<10} {:>5.2} GB  ", gb(value)), Style::new().fg(BRIGHT)),
+                            Span::styled("●".repeat(filled), Style::new().fg(crate::theme::ACCENT)),
+                            Span::styled("○".repeat(12 - filled), Style::new().fg(DIM)),
+                            Span::styled(format!(" {:>3.0}%", pct * 100.0), Style::new().fg(DIM)),
+                        ])
+                    };
+                    lines.push(Line::from(Span::styled(format!("TOTAL      {:.2} GB", gb(a.total)), Style::new().fg(BRIGHT).bold())));
+                    lines.push(meter("Used", a.used, a.total));
+                    lines.push(meter("Available", available, a.total));
+                    lines.push(meter("Cached", a.cached, a.total));
+                    lines.push(meter("Free", a.free, a.total));
+                    lines.push(Line::from(Span::styled(format!("SWAP  {:.2} GB", gb(a.swap_total)), Style::new().fg(BRIGHT).bold())));
+                    lines.push(meter("Used", a.swap_used, a.swap_total));
+                    lines.push(meter("Free", a.swap_total.saturating_sub(a.swap_used), a.swap_total));
+                    lines.push(Line::from(Span::styled(format!("App {:.1} · Wired {:.1} · Compressed {:.1} GB   Pressure {}", gb(a.app), gb(a.wired), gb(a.compressed), a.pressure_str()), Style::new().fg(DIM))));
                 } else {
-                    f.render_widget(
-                        Paragraph::new(vec![
-                            Line::from(vec![
-                                Span::styled(format!("USED {app_pct:.1}%"), Style::new().fg(BRIGHT).bold()),
-                                Span::styled(format!("   {:.2}/{:.2} GB · no cache", am.map(|a| a.used as f64 / 1e9).unwrap_or(0.0), am.map(|a| a.total as f64 / 1e9).unwrap_or(m.memory.ram_total as f64 / 1e9)), Style::new().fg(DIM)), 
-                            ]),
-                            Line::from(Span::styled(format!("SWAP {:.2}/{:.2} GB", m.memory.swap_usage as f64 / 1e9, m.memory.swap_total as f64 / 1e9), Style::new().fg(DIM))),
-                        ]),
-                        v[0],
-                    );
+                    lines.push(Line::from(Span::styled(format!("Used {:.1}%   Swap {:.2}/{:.2} GB", app_pct, m.memory.swap_usage as f64 / 1e9, m.memory.swap_total as f64 / 1e9), Style::new().fg(BRIGHT))));
+                    lines.push(Line::from(Span::styled("Apple memory breakdown unavailable", Style::new().fg(DIM))));
                 }
-                let buf = f.buffer_mut();
-                components::history(v[1], buf, &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
-                let rest = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(v[2]);
-                let pressure = am.map(|a| a.pressure_level() / 100.0).unwrap_or(0.0);
-                let pressure_label = am.map(|a| a.pressure_str()).unwrap_or("Unknown");
-                components::gauge(rest[0], buf, pressure, pressure_label.to_uppercase(), GaugeKind::Memory);
-                let pline = match am {
-                    Some(a) => format!("App {:.1} GB · cached {:.1} GB · {}", a.app as f64 / 1e9, a.cached as f64 / 1e9, a.pressure_str()),
-                    None => "Apple detail unavailable — showing macmon fallback".to_string(),
-                };
-                f.render_widget(Paragraph::new(Span::styled(pline, Style::new().fg(DIM))), rest[1]);
+                let rows = Layout::vertical([Constraint::Length(9), Constraint::Min(4)]).split(inner);
+                f.render_widget(Paragraph::new(lines), rows[0]);
+                components::history(rows[1], f.buffer_mut(), &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
             }
         }
         "POWER" => {

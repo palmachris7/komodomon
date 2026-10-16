@@ -14,7 +14,7 @@ use crate::widgets::{BrailleChart, ChartMode, GradientGauge};
 
 pub fn panel(title: &str) -> Block<'_> {
     Block::bordered()
-        .border_type(BorderType::Rounded)
+        .border_type(BorderType::Plain)
         .border_style(Style::new().fg(BORDER_NORMAL))
         .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()))
 }
@@ -102,12 +102,28 @@ pub fn stat(
     );
 }
 
+pub fn overview_chart(frame: &mut ratatui::Frame, area: Rect, title: &str, value: String, data: &[f32], max: f32, kind: HistoryKind) {
+    if area.width < 4 || area.height < 3 { return; }
+    let block = panel(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 { return; }
+    frame.render_widget(ratatui::widgets::Paragraph::new(value).style(Style::new().fg(BRIGHT).bold()),
+        Rect::new(inner.x, inner.y, inner.width, 1));
+    if inner.height > 1 {
+        history(Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1), frame.buffer_mut(), data, max, kind);
+    }
+}
+
 pub fn mini_history(frame: &mut ratatui::Frame, area: Rect, data: &[f32], max: f32, kind: HistoryKind) {
     if area.height < 3 {
         return;
     }
-    let chart = Rect::new(area.x, area.y + 3, area.width, area.height - 3);
-    history(chart, frame.buffer_mut(), data, max, kind);
+    let inner = panel("").inner(area);
+    if inner.height > 2 {
+        let chart = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+        history(chart, frame.buffer_mut(), data, max, kind);
+    }
 }
 
 /// Per-core grid, 2 columns. Each row: label + Braille line + %.

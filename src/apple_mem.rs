@@ -14,6 +14,7 @@ pub struct AppleMem {
     pub wired: u64,
     pub compressed: u64,
     pub cached: u64,
+    pub free: u64,
     pub swap_total: u64,
     pub swap_used: u64,
     /// kern.memorystatus_vm_pressure_level: 1 Normal, 2 Warning, 4 Critical, 0 unknown.
@@ -96,7 +97,7 @@ pub fn read() -> Option<AppleMem> {
     let total = sysctl_u64(&mut [libc::CTL_HW, libc::HW_MEMSIZE])?;
     let ps = page_size();
 
-    let (wire, comp, anon, purge, inact, spec) = unsafe {
+    let (wire, comp, anon, purge, inact, spec, free) = unsafe {
         let mut count: u32 = libc::HOST_VM_INFO64_COUNT as _;
         let mut stats: libc::vm_statistics64 = std::mem::zeroed();
         #[allow(deprecated)]
@@ -116,6 +117,7 @@ pub fn read() -> Option<AppleMem> {
             stats.purgeable_count as u64,
             stats.inactive_count as u64,
             stats.speculative_count as u64,
+            stats.free_count as u64 * ps,
         )
     };
 
@@ -138,7 +140,7 @@ pub fn read() -> Option<AppleMem> {
         }
     };
 
-    Some(compute(total, ps, wire, comp, anon, purge, inact, spec, swap_used, swap_total, pressure_level()))
+    Some(compute(total, ps, wire, comp, anon, purge, inact, spec, free, swap_used, swap_total, pressure_level()))
 }
 
 #[cfg(test)]
@@ -153,7 +155,7 @@ mod tests {
     #[test]
     fn activity_monitor_math_matches_fixture() {
         let m = compute(
-            25769803776, 16384, 150785, 96838, 638863, 89370, 442799, 17369, 0, 0, 1,
+            25769803776, 16384, 150785, 96838, 638863, 89370, 442799, 17369, 13239 * 16384, 0, 0, 1,
         );
         assert!((m.app as f64 / GB - 9.0).abs() < 0.05, "app={}", m.app);
         assert!((m.wired as f64 / GB - 2.47).abs() < 0.05, "wired={}", m.wired);
@@ -161,15 +163,16 @@ mod tests {
         assert!((m.used as f64 / GB - 13.06).abs() < 0.1, "used={}", m.used);
         assert!((m.used_pct() - 50.7).abs() < 0.5, "pct={}", m.used_pct());
         assert!((m.cached as f64 / GB - 9.0).abs() < 0.1, "cached={}", m.cached);
+        assert!((m.free as f64 / GB - 0.2169).abs() < 0.001, "free={}", m.free);
     }
 
     #[test]
     fn guards_underflow_and_overflow() {
         // purgeable > anonymous → app saturates at 0, never underflows.
-        let m = compute(16_000_000_000, 16384, 10, 10, 5, 100, 0, 0, 0, 0, 1);
+        let m = compute(16_000_000_000, 16384, 10, 10, 5, 100, 0, 0, 1, 0, 0, 1);
         assert_eq!(m.app, 0);
         // used never exceeds total.
-        let m = compute(1_000, 16384, u64::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 1);
+        let m = compute(1_000, 16384, u64::MAX / 2, 0, 0, 0, 0, 0, 0, 0, 0, 1);
         assert_eq!(m.used, 1_000);
     }
 
@@ -202,6 +205,7 @@ pub fn compute(
     purge: u64,
     inact: u64,
     spec: u64,
+    free: u64,
     swap_used: u64,
     swap_total: u64,
     pressure: i32,
@@ -221,6 +225,7 @@ pub fn compute(
         wired,
         compressed,
         cached,
+        free,
         swap_total,
         swap_used,
         pressure,
