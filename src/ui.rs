@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
@@ -91,6 +91,22 @@ pub fn panel_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
     }
 }
 
+/// Interpolate the card<->panel morph rect with an ease-out cubic. `t` in 0..1.
+pub fn transition_rect(
+    from: ratatui::layout::Rect,
+    to: ratatui::layout::Rect,
+    t: f32,
+) -> ratatui::layout::Rect {
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let lerp = |a: u16, b: u16| (a as f32 + (b as f32 - a as f32) * e).round() as u16;
+    ratatui::layout::Rect::new(
+        lerp(from.x, to.x),
+        lerp(from.y, to.y),
+        lerp(from.width, to.width),
+        lerp(from.height, to.height),
+    )
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;
@@ -104,6 +120,14 @@ mod layout_tests {
                 assert!(card.right() <= area.right() && card.bottom() <= area.bottom());
             }
         }
+    }
+
+    #[test]
+    fn transition_hits_both_ends() {
+        let a = Rect::new(0, 1, 30, 10);
+        let b = Rect::new(0, 1, 100, 30);
+        assert_eq!(transition_rect(a, b, 0.0), a);
+        assert_eq!(transition_rect(a, b, 1.0), b);
     }
 
     #[test]
@@ -638,5 +662,17 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             1,
         );
         f.render_widget(Paragraph::new(Line::from(meta)), meta_area);
+    }
+
+    // Morph: accent border flying from the origin card to the full content area.
+    if let Some(tr) = &s.transition {
+        let t = tr.start.elapsed().as_millis() as f32 / crate::app::TRANSITION_MS as f32;
+        let rect = transition_rect(tr.from, tr.to, t);
+        f.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Plain)
+                .border_style(Style::new().fg(ACCENT)),
+            rect,
+        );
     }
 }
