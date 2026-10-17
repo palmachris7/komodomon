@@ -20,8 +20,9 @@ pub struct OverviewLayout {
     pub disk: ratatui::layout::Rect,
 }
 
-/// Card index (row-major) -> detail tab index.
-pub const CARD_TABS: [usize; 6] = [1, 2, 3, 7, 4, 8];
+/// Overview focus order (reading order) -> detail tab index.
+/// 0..6 are the stat cards; 6/7/8 are processes / network / disk.
+pub const FOCUS_TABS: [usize; 9] = [1, 2, 3, 7, 4, 8, 9, 5, 6];
 
 pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
     let card_height = if area.height >= 22 {
@@ -68,43 +69,33 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
     }
 }
 
-/// Card index under (x, y) in the overview, if any.
-pub fn card_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
-    overview_layout(area)
-        .cards
-        .iter()
-        .position(|r| r.width > 0 && r.height > 0 && r.contains((x, y).into()))
-}
-
-/// Tab index for the lower overview panels: processes / net / disk.
-pub fn panel_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
+/// Focused overview cell for a keyboard position (0..=8).
+pub fn focus_rect(focus: usize, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     let l = overview_layout(area);
-    let hit = |r: &ratatui::layout::Rect| r.width > 0 && r.height > 0 && r.contains((x, y).into());
-    if hit(&l.processes) {
-        Some(9)
-    } else if hit(&l.network) {
-        Some(5)
-    } else if hit(&l.disk) {
-        Some(6)
-    } else {
-        None
+    match focus {
+        0..=5 => l.cards[focus],
+        6 => l.processes,
+        7 => l.network,
+        _ => l.disk,
     }
 }
 
-/// Interpolate the card<->panel morph rect with an ease-out cubic. `t` in 0..1.
-pub fn transition_rect(
-    from: ratatui::layout::Rect,
-    to: ratatui::layout::Rect,
-    t: f32,
-) -> ratatui::layout::Rect {
-    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
-    let lerp = |a: u16, b: u16| (a as f32 + (b as f32 - a as f32) * e).round() as u16;
-    ratatui::layout::Rect::new(
-        lerp(from.x, to.x),
-        lerp(from.y, to.y),
-        lerp(from.width, to.width),
-        lerp(from.height, to.height),
-    )
+/// Overview cell under (x, y), if any.
+pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
+    let l = overview_layout(area);
+    let hit = |r: &ratatui::layout::Rect| r.width > 0 && r.height > 0 && r.contains((x, y).into());
+    if let Some(i) = l.cards.iter().position(hit) {
+        return Some(i);
+    }
+    if hit(&l.processes) {
+        Some(6)
+    } else if hit(&l.network) {
+        Some(7)
+    } else if hit(&l.disk) {
+        Some(8)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -123,19 +114,12 @@ mod layout_tests {
     }
 
     #[test]
-    fn transition_hits_both_ends() {
-        let a = Rect::new(0, 1, 30, 10);
-        let b = Rect::new(0, 1, 100, 30);
-        assert_eq!(transition_rect(a, b, 0.0), a);
-        assert_eq!(transition_rect(a, b, 1.0), b);
-    }
-
-    #[test]
-    fn card_at_matches_card_rects() {
+    fn focus_at_matches_every_cell() {
         let area = Rect::new(0, 0, 100, 30);
-        for (i, card) in overview_layout(area).cards.iter().enumerate() {
-            if card.width > 0 && card.height > 0 {
-                assert_eq!(card_at(card.x, card.y, area), Some(i));
+        for focus in 0..9 {
+            let r = focus_rect(focus, area);
+            if r.width > 0 && r.height > 0 {
+                assert_eq!(focus_at(r.x, r.y, area), Some(focus));
             }
         }
     }
@@ -180,22 +164,22 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let cpu_pct = m.cpu_usage_pct * 100.0;
             components::stat(f, top[0], "◉ CPU",
                 format!("{cpu_pct:.0}%"),
-                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power), s.focus == 0);
+                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power));
             components::mini_history(f, top[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
             let gpu_pct = m.gpu_usage.1 * 100.0;
             components::stat(f, top[1], "◈ GPU",
                 format!("{gpu_pct:.0}%"),
-                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 1);
+                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power));
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
                 Some(a) => components::stat(f, top[2], "▣ Memory pressure",
                     a.pressure_str().to_string(),
-                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct()), s.focus == 2),
+                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct())),
                 None => components::stat(f, top[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
-                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
+                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9)),
             }
             components::mini_history(f, top[2], &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
 
@@ -204,12 +188,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let hot = ct.max(gt);
             components::stat(f, bottom[0], "° Temp",
                 format!("{ct:.0} °C"),
-                format!("GPU {gt:.0} °C   peak {hot:.0} °C"), s.focus == 3);
+                format!("GPU {gt:.0} °C   peak {hot:.0} °C"));
             components::mini_history(f, bottom[0], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
             components::stat(f, bottom[1], "⚡ Power",
                 format!("{:.1} W", m.all_power),
-                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power), s.focus == 4);
+                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power));
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
             components::mini_history(f, bottom[1], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
@@ -218,11 +202,11 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
-                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)), s.focus == 5);
+                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)));
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
-                    "fanless Mac".to_string(), s.focus == 5);
+                    "fanless Mac".to_string());
             }
 
             if lay.processes.height >= 4 {
@@ -664,10 +648,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         f.render_widget(Paragraph::new(Line::from(meta)), meta_area);
     }
 
-    // Morph: accent border flying from the origin card to the full content area.
-    if let Some(tr) = &s.transition {
-        let t = tr.start.elapsed().as_millis() as f32 / crate::app::TRANSITION_MS as f32;
-        let rect = transition_rect(tr.from, tr.to, t);
+    // Focus ring: the overview cell arrows/click land on. One overlay, so
+    // cards and the bottom panels read the same way.
+    if s.tab == 0 {
+        let rect = focus_rect(s.focus, area);
         f.render_widget(
             Block::bordered()
                 .border_type(BorderType::Plain)

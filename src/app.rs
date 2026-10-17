@@ -16,24 +16,7 @@ pub const TABS: [&str; 10] = [
 pub const TAB_LABELS: [&str; 10] =
     ["Overview", "CPU", "GPU", "Mem", "Power", "Net", "Disk", "Thermals", "Fans", "Processes"];
 
-/// Frame-to-frame card<->panel morph. Content swaps instantly; the accent
-/// border flies from the origin card to the full area (and back on Esc).
-/// ponytail: border morph only — true content cross-zoom would need
-/// render-to-buffer, add only if the instant swap ever feels wrong.
-pub const TRANSITION_MS: u64 = 180;
-
-pub struct Transition {
-    pub from: Rect,
-    pub to: Rect,
-    pub start: Instant,
-}
-
-impl Transition {
-    fn new(from: Rect, to: Rect) -> Self {
-        Self { from, to, start: Instant::now() }
-    }
-}
-
+/// Inner content area: 1-row breadcrumb above, 1-row footer below.
 fn content_rect(size: ratatui::layout::Size) -> Rect {
     Rect::new(0, 1, size.width, size.height.saturating_sub(2))
 }
@@ -41,10 +24,9 @@ fn content_rect(size: ratatui::layout::Size) -> Rect {
 pub struct AppState {
     pub running: bool,
     pub tab: usize,
-    /// Focused overview card (0..5). Stays put when returning from a detail view.
+    /// Focused overview cell (0..9 in reading order). Stays put when
+    /// returning from a detail view.
     pub focus: usize,
-    /// Active expand/collapse morph, cleared once it finishes.
-    pub transition: Option<Transition>,
     pub interval_ms: u64,
     pub collector: MetricsCollector,
     pub fans: FanTelemetry,
@@ -64,7 +46,6 @@ impl AppState {
             running: true,
             tab: 0,
             focus: 0,
-            transition: None,
             interval_ms,
             collector,
             fans: FanTelemetry::new(),
@@ -83,19 +64,8 @@ impl AppState {
         let mut last = Instant::now();
         while self.running {
             t.draw(|f| crate::ui::draw(f, self))?;
-            let animating = self
-                .transition
-                .as_ref()
-                .is_some_and(|tr| tr.start.elapsed() < Duration::from_millis(TRANSITION_MS));
-            if !animating && self.transition.is_some() {
-                self.transition = None;
-            }
             let tick = Duration::from_millis(self.interval_ms);
-            let mut timeout = tick.saturating_sub(last.elapsed());
-            if animating {
-                // ~60 fps while morphing; the tick still drives data refresh.
-                timeout = timeout.min(Duration::from_millis(16));
-            }
+            let timeout = tick.saturating_sub(last.elapsed());
             if event::poll(timeout)?
                 && let event = event::read()? {
                     if let Event::Mouse(mouse) = event {
@@ -103,19 +73,12 @@ impl AppState {
                             let size = t.size()?;
                             let content = content_rect(size);
                             if self.tab == 0 {
-                                if let Some(card) = crate::ui::card_at(mouse.column, mouse.row, content) {
-                                    self.focus = card;
-                                    let from = crate::ui::overview_layout(content).cards[card];
-                                    self.transition = Some(Transition::new(from, content));
-                                    self.tab = crate::ui::CARD_TABS[card];
-                                } else if let Some(tab) = crate::ui::panel_at(mouse.column, mouse.row, content) {
-                                    self.transition = None;
-                                    self.tab = tab;
+                                if let Some(cell) = crate::ui::focus_at(mouse.column, mouse.row, content) {
+                                    self.focus = cell;
+                                    self.tab = crate::ui::FOCUS_TABS[cell];
                                 }
                             } else if mouse.row == 0 {
                                 // Click the breadcrumb to go back.
-                                let to = crate::ui::overview_layout(content).cards[self.focus.min(5)];
-                                self.transition = Some(Transition::new(content, to));
                                 self.tab = 0;
                             }
                         }
@@ -149,12 +112,10 @@ impl AppState {
                         KeyCode::Char(c @ '1'..='9') => {
                             let i = (c as usize) - ('1' as usize);
                             if i < TABS.len() {
-                                self.transition = None;
                                 self.tab = i;
                             }
                         }
                         KeyCode::Char('0') => {
-                            self.transition = None;
                             self.tab = 0;
                         }
                         KeyCode::Right if self.tab == 0 && self.focus % 3 < 2 => self.focus += 1,
@@ -170,33 +131,30 @@ impl AppState {
                                 .set_sample_interval((self.interval_ms / 2).max(250) as u32);
                         }
                         KeyCode::Char('/') => {
-                            self.transition = None;
                             self.tab = TABS.iter().position(|t| *t == "PROCESSES").unwrap_or(self.tab);
                             self.processes.filter_mode = true;
                         }
                         KeyCode::Enter => {
                             if self.tab == 0 {
-                                let card = self.focus.min(5);
-                                if let Ok(size) = t.size() {
-                                    let content = content_rect(size);
-                                    let from = crate::ui::overview_layout(content).cards[card];
-                                    self.transition = Some(Transition::new(from, content));
-                                }
-                                self.tab = crate::ui::CARD_TABS[card];
+                                self.tab = crate::ui::FOCUS_TABS[self.focus.min(8)];
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.sort_mem = !self.processes.sort_mem;
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            if self.tab == 0 && self.focus >= 3 {
-                                self.focus -= 3;
+                            if self.tab == 0 {
+                                if self.focus >= 3 {
+                                    self.focus -= 3;
+                                }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if self.tab == 0 && self.focus < 3 {
-                                self.focus += 3;
+                            if self.tab == 0 {
+                                if self.focus < 6 {
+                                    self.focus += 3;
+                                }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
                             }
@@ -213,11 +171,6 @@ impl AppState {
                         }
                         KeyCode::Esc => {
                             if self.tab != 0 {
-                                if let Ok(size) = t.size() {
-                                    let content = content_rect(size);
-                                    let to = crate::ui::overview_layout(content).cards[self.focus.min(5)];
-                                    self.transition = Some(Transition::new(content, to));
-                                }
                                 self.tab = 0;
                             } else {
                                 self.processes.filter.clear();
