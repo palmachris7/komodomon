@@ -8,14 +8,20 @@ use ratatui::widgets::{Block, BorderType, Widget};
 
 use std::sync::OnceLock;
 
-use crate::theme::{BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
+use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
 use crate::theme::{cpu_palette, memory_palette, power_palette, temp_palette, usage_color};
 use crate::widgets::{BrailleChart, ChartMode, GradientGauge};
 
 pub fn panel(title: &str) -> Block<'_> {
+    panel_focused(title, false)
+}
+
+/// Same panel, accent border when focused. Title stays on the border either way.
+pub fn panel_focused(title: &str, focused: bool) -> Block<'_> {
+    let border = if focused { ACCENT } else { BORDER_NORMAL };
     Block::bordered()
         .border_type(BorderType::Plain)
-        .border_style(Style::new().fg(BORDER_NORMAL))
+        .border_style(Style::new().fg(border))
         .title(Span::styled(format!(" {title} "), Style::new().fg(TITLE)))
 }
 
@@ -81,15 +87,16 @@ pub fn dual_gauge(area: Rect, buf: &mut Buffer, a: (&str, f32), b: (&str, f32), 
 }
 
 /// Mini stat panel, calm: big soft-white value + dim detail. Used by OVERVIEW.
-/// Color lives in the detail tabs, not here. Focus ring is drawn by the UI.
+/// Color lives in the detail tabs, not here. `focused` lights the border.
 pub fn stat(
     frame: &mut ratatui::Frame,
     area: Rect,
     title: &str,
     big: String,
     small: String,
+    focused: bool,
 ) {
-    let b = panel(title);
+    let b = panel_focused(title, focused);
     let inner = b.inner(area);
     frame.render_widget(b, area);
     use ratatui::widgets::Paragraph;
@@ -102,9 +109,9 @@ pub fn stat(
     );
 }
 
-pub fn overview_chart(frame: &mut ratatui::Frame, area: Rect, title: &str, value: String, data: &[f32], max: f32, kind: HistoryKind) {
+pub fn overview_chart(frame: &mut ratatui::Frame, area: Rect, title: &str, value: String, data: &[f32], max: f32, kind: HistoryKind, focused: bool) {
     if area.width < 4 || area.height < 3 { return; }
-    let block = panel(title);
+    let block = panel_focused(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 { return; }

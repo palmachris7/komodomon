@@ -118,8 +118,16 @@ impl AppState {
                         KeyCode::Char('0') => {
                             self.tab = 0;
                         }
-                        KeyCode::Right if self.tab == 0 && self.focus % 3 < 2 => self.focus += 1,
-                        KeyCode::Left if self.tab == 0 && self.focus % 3 > 0 => self.focus -= 1,
+                        KeyCode::Right if self.tab == 0 => {
+                            if let Ok(size) = t.size() {
+                                self.focus = crate::ui::neighbor(self.focus, 1, 0, content_rect(size));
+                            }
+                        }
+                        KeyCode::Left if self.tab == 0 => {
+                            if let Ok(size) = t.size() {
+                                self.focus = crate::ui::neighbor(self.focus, -1, 0, content_rect(size));
+                            }
+                        }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.interval_ms = (self.interval_ms + 500).min(10000);
                             self.collector
@@ -143,8 +151,8 @@ impl AppState {
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
                             if self.tab == 0 {
-                                if self.focus >= 3 {
-                                    self.focus -= 3;
+                                if let Ok(size) = t.size() {
+                                    self.focus = crate::ui::neighbor(self.focus, 0, -1, content_rect(size));
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
@@ -152,8 +160,8 @@ impl AppState {
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
                             if self.tab == 0 {
-                                if self.focus < 6 {
-                                    self.focus += 3;
+                                if let Ok(size) = t.size() {
+                                    self.focus = crate::ui::neighbor(self.focus, 0, 1, content_rect(size));
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);

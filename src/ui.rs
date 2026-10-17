@@ -2,11 +2,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
-use crate::theme::{ACCENT, BRIGHT, DIM, TITLE, temp_color};
+use crate::theme::{ACCENT, BRIGHT, DIM, temp_color};
 
 fn hot_fallback(a: f32, b: f32) -> f32 {
     a.max(b)
@@ -80,6 +80,47 @@ pub fn focus_rect(focus: usize, area: ratatui::layout::Rect) -> ratatui::layout:
     }
 }
 
+fn center(r: ratatui::layout::Rect) -> (f32, f32) {
+    (
+        r.x as f32 + r.width as f32 / 2.0,
+        r.y as f32 + r.height as f32 / 2.0,
+    )
+}
+
+/// Spatial arrow navigation over the 9 cells. The grid is not uniform
+/// (network/disk stack under Fans), so pick the nearest cell in the asked
+/// direction, weighting sideways drift heavily. Returns `focus` if none.
+pub fn neighbor(focus: usize, dx: i32, dy: i32, area: ratatui::layout::Rect) -> usize {
+    let from = center(focus_rect(focus, area));
+    let mut best = focus;
+    let mut best_cost = f32::MAX;
+    for i in 0..9 {
+        if i == focus {
+            continue;
+        }
+        let c = center(focus_rect(i, area));
+        let vx = c.0 - from.0;
+        let vy = c.1 - from.1;
+        if dx != 0 && vx * dx as f32 <= 0.0 {
+            continue;
+        }
+        if dy != 0 && vy * dy as f32 <= 0.0 {
+            continue;
+        }
+        let (along, across) = if dx != 0 {
+            (vx.abs(), vy.abs())
+        } else {
+            (vy.abs(), vx.abs())
+        };
+        let cost = along + across * 3.0;
+        if cost < best_cost {
+            best_cost = cost;
+            best = i;
+        }
+    }
+    best
+}
+
 /// Overview cell under (x, y), if any.
 pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
     let l = overview_layout(area);
@@ -114,6 +155,15 @@ mod layout_tests {
     }
 
     #[test]
+    fn neighbor_follows_the_stacked_right_column() {
+        let area = Rect::new(0, 0, 100, 30);
+        assert_eq!(neighbor(5, 0, 1, area), 7); // Fans -> Network
+        assert_eq!(neighbor(7, 0, 1, area), 8); // Network -> Disk
+        assert_eq!(neighbor(7, 0, -1, area), 5); // Network -> Fans
+        assert_eq!(neighbor(3, 0, 1, area), 6); // Temp -> Processes
+    }
+
+    #[test]
     fn focus_at_matches_every_cell() {
         let area = Rect::new(0, 0, 100, 30);
         for focus in 0..9 {
@@ -133,17 +183,15 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     ])
     .split(f.area());
 
-    // Breadcrumb: persistent "where am I" cue, replaces the tab bar.
-    let crumbs = if s.tab == 0 {
-        Line::from(Span::styled(" Overview", Style::new().fg(TITLE)))
-    } else {
-        Line::from(vec![
+    // Breadcrumb only when drilled in. Overview needs no label.
+    if s.tab != 0 {
+        let crumbs = Line::from(vec![
             Span::styled(" ‹ Overview", Style::new().fg(DIM)),
             Span::styled(" / ", Style::new().fg(DIM)),
             Span::styled(TAB_LABELS[s.tab], Style::new().fg(BRIGHT).bold()),
-        ])
-    };
-    f.render_widget(Paragraph::new(crumbs), rows[0]);
+        ]);
+        f.render_widget(Paragraph::new(crumbs), rows[0]);
+    }
 
     let area = rows[1];
     let m = s.collector.latest.as_ref();
@@ -164,22 +212,22 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let cpu_pct = m.cpu_usage_pct * 100.0;
             components::stat(f, top[0], "◉ CPU",
                 format!("{cpu_pct:.0}%"),
-                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power));
+                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power), s.focus == 0);
             components::mini_history(f, top[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
             let gpu_pct = m.gpu_usage.1 * 100.0;
             components::stat(f, top[1], "◈ GPU",
                 format!("{gpu_pct:.0}%"),
-                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power));
+                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 1);
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
                 Some(a) => components::stat(f, top[2], "▣ Memory pressure",
                     a.pressure_str().to_string(),
-                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct())),
+                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct()), s.focus == 2),
                 None => components::stat(f, top[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
-                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9)),
+                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
             }
             components::mini_history(f, top[2], &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
 
@@ -188,12 +236,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let hot = ct.max(gt);
             components::stat(f, bottom[0], "° Temp",
                 format!("{ct:.0} °C"),
-                format!("GPU {gt:.0} °C   peak {hot:.0} °C"));
+                format!("GPU {gt:.0} °C   peak {hot:.0} °C"), s.focus == 3);
             components::mini_history(f, bottom[0], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
             components::stat(f, bottom[1], "⚡ Power",
                 format!("{:.1} W", m.all_power),
-                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power));
+                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power), s.focus == 4);
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
             components::mini_history(f, bottom[1], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
@@ -202,15 +250,15 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
-                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)));
+                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)), s.focus == 5);
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
-                    "fanless Mac".to_string());
+                    "fanless Mac".to_string(), s.focus == 5);
             }
 
             if lay.processes.height >= 4 {
-                let process_panel = components::panel("▤ Processes · top CPU");
+                let process_panel = components::panel_focused("▤ Processes · top CPU", s.focus == 6);
                 let process_inner = process_panel.inner(lay.processes);
                 f.render_widget(process_panel, lay.processes);
                 let name_width = process_inner.width.saturating_sub(13) as usize;
@@ -234,7 +282,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
+                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory, s.focus == 7);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -242,7 +290,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let write_history = h.disk_write.to_vec();
                 let disk_io: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(read, write)| read + write).collect();
                 let disk_max = disk_io.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.disk, "Disk I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power);
+                components::overview_chart(f, lay.disk, "Disk I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power, s.focus == 8);
             }
         }
         "CPU" => {
@@ -283,8 +331,8 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 v[0],
             );
             let cluster_charts = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(v[1]);
-            components::overview_chart(f, cluster_charts[0], "E-CORES", format!("{:.0}%", m.ecpu_usage.1 * 100.0), &h.ecpu.to_vec(), 100.0, HistoryKind::Usage);
-            components::overview_chart(f, cluster_charts[1], "P-CORES", format!("{:.0}%", m.pcpu_usage.1 * 100.0), &h.pcpu.to_vec(), 100.0, HistoryKind::Usage);
+            components::overview_chart(f, cluster_charts[0], "E-CORES", format!("{:.0}%", m.ecpu_usage.1 * 100.0), &h.ecpu.to_vec(), 100.0, HistoryKind::Usage, false);
+            components::overview_chart(f, cluster_charts[1], "P-CORES", format!("{:.0}%", m.pcpu_usage.1 * 100.0), &h.pcpu.to_vec(), 100.0, HistoryKind::Usage, false);
             let buf = f.buffer_mut();
             let rest = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).split(v[2]);
             components::dual_gauge(
@@ -648,15 +696,6 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         f.render_widget(Paragraph::new(Line::from(meta)), meta_area);
     }
 
-    // Focus ring: the overview cell arrows/click land on. One overlay, so
-    // cards and the bottom panels read the same way.
-    if s.tab == 0 {
-        let rect = focus_rect(s.focus, area);
-        f.render_widget(
-            Block::bordered()
-                .border_type(BorderType::Plain)
-                .border_style(Style::new().fg(ACCENT)),
-            rect,
-        );
-    }
+    // Focus is drawn as an accent border by the widgets themselves,
+    // so the panel title stays readable.
 }
