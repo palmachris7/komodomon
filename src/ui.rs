@@ -222,14 +222,14 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
-                Some(a) => components::stat(f, top[2], "▣ Memory pressure",
-                    a.pressure_str().to_string(),
-                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct()), s.focus == 2),
+                Some(a) => components::stat(f, top[2], "▣ Ram",
+                    format!("{:.0}%  {:.1}/{:.1} GB", a.used_pct(), a.used as f64 / 1e9, a.total as f64 / 1e9),
+                    format!("App {:.1} · Wired {:.1} · Comp {:.1}", a.app as f64 / 1e9, a.wired as f64 / 1e9, a.compressed as f64 / 1e9), s.focus == 2),
                 None => components::stat(f, top[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
                     format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
             }
-            components::mini_history(f, top[2], &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
+            components::mini_history(f, top[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Memory);
 
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
@@ -525,7 +525,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 }
                 let rows = Layout::vertical([Constraint::Length(9), Constraint::Min(4)]).split(inner);
                 f.render_widget(Paragraph::new(lines), rows[0]);
-                components::history(rows[1], f.buffer_mut(), &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
+                components::history(rows[1], f.buffer_mut(), &h.ram_pct.to_vec(), 100.0, HistoryKind::Memory);
             }
         }
         "POWER" => {
