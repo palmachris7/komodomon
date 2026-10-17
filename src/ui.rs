@@ -1,49 +1,117 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
-use crate::theme::{ACCENT, BRIGHT, DIM, temp_color};
+use crate::theme::{ACCENT, BRIGHT, DIM, TITLE, temp_color};
 
 fn hot_fallback(a: f32, b: f32) -> f32 {
     a.max(b)
 }
 
-fn tab_rects(area: ratatui::layout::Rect) -> Vec<ratatui::layout::Rect> {
-    let mut x = area.x;
-    let mut y = area.y;
-    TAB_LABELS.iter().map(|tab| {
-        let width = tab.len() as u16 + 2;
-        if x > area.x && x.saturating_add(width) > area.right() {
-            x = area.x;
-            y = y.saturating_add(1);
-        }
-        let rect = ratatui::layout::Rect::new(x, y, width.min(area.right().saturating_sub(x)), u16::from(y < area.bottom()));
-        x = x.saturating_add(width + 1);
-        rect
-    }).collect()
+/// Overview grid regions, shared by drawing and hit-testing.
+pub struct OverviewLayout {
+    pub cards: [ratatui::layout::Rect; 6],
+    pub processes: ratatui::layout::Rect,
+    pub network: ratatui::layout::Rect,
+    pub disk: ratatui::layout::Rect,
 }
 
-pub fn tab_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
-    tab_rects(area).iter().position(|rect| rect.contains((x, y).into()))
+/// Card index (row-major) -> detail tab index.
+pub const CARD_TABS: [usize; 6] = [1, 2, 3, 7, 4, 8];
+
+pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
+    let card_height = if area.height >= 22 {
+        (area.height / 4).clamp(7, 14)
+    } else {
+        area.height / 2
+    };
+    let rows = Layout::vertical([
+        Constraint::Length(card_height),
+        Constraint::Length(card_height),
+        Constraint::Min(0),
+    ])
+    .split(area);
+    let top = Layout::horizontal([
+        Constraint::Percentage(33),
+        Constraint::Percentage(34),
+        Constraint::Percentage(33),
+    ])
+    .split(rows[0]);
+    let bottom = Layout::horizontal([
+        Constraint::Percentage(33),
+        Constraint::Percentage(34),
+        Constraint::Percentage(33),
+    ])
+    .split(rows[1]);
+    let mut processes = ratatui::layout::Rect::default();
+    let mut network = ratatui::layout::Rect::default();
+    let mut disk = ratatui::layout::Rect::default();
+    if rows[2].height >= 4 {
+        let sections =
+            Layout::horizontal([Constraint::Percentage(65), Constraint::Min(0)]).split(rows[2]);
+        processes = sections[0];
+        let chart_rows =
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(sections[1]);
+        network = chart_rows[0];
+        disk = chart_rows[1];
+    }
+    OverviewLayout {
+        cards: [top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]],
+        processes,
+        network,
+        disk,
+    }
+}
+
+/// Card index under (x, y) in the overview, if any.
+pub fn card_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
+    overview_layout(area)
+        .cards
+        .iter()
+        .position(|r| r.width > 0 && r.height > 0 && r.contains((x, y).into()))
+}
+
+/// Tab index for the lower overview panels: processes / net / disk.
+pub fn panel_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
+    let l = overview_layout(area);
+    let hit = |r: &ratatui::layout::Rect| r.width > 0 && r.height > 0 && r.contains((x, y).into());
+    if hit(&l.processes) {
+        Some(9)
+    } else if hit(&l.network) {
+        Some(5)
+    } else if hit(&l.disk) {
+        Some(6)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
-mod tab_tests {
+mod layout_tests {
     use super::*;
     use ratatui::layout::Rect;
 
     #[test]
-    fn hitboxes_match_visible_tabs_even_when_wrapped() {
-        for width in [24, 48, 120] {
-            let area = Rect::new(0, 1, width, 3);
-            for (index, rect) in tab_rects(area).iter().enumerate() {
-                if rect.width > 0 && rect.height > 0 {
-                    assert_eq!(tab_at(rect.x, rect.y, area), Some(index));
-                }
+    fn overview_boxes_stay_inside_the_area() {
+        for (w, h) in [(80, 24), (120, 40), (40, 12)] {
+            let area = Rect::new(0, 0, w, h);
+            for card in overview_layout(area).cards {
+                assert!(card.right() <= area.right() && card.bottom() <= area.bottom());
+            }
+        }
+    }
+
+    #[test]
+    fn card_at_matches_card_rects() {
+        let area = Rect::new(0, 0, 100, 30);
+        for (i, card) in overview_layout(area).cards.iter().enumerate() {
+            if card.width > 0 && card.height > 0 {
+                assert_eq!(card_at(card.x, card.y, area), Some(i));
             }
         }
     }
@@ -51,21 +119,23 @@ mod tab_tests {
 
 pub fn draw(f: &mut Frame, s: &AppState) {
     let rows = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(f.area());
 
-    let tabs_area = rows[0];
-    for (index, (tab, rect)) in TAB_LABELS.iter().zip(tab_rects(tabs_area)).enumerate() {
-        let style = if index == s.tab {
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(DIM)
-        };
-        f.render_widget(Paragraph::new(format!(" {tab} ")).style(style), rect);
-    }
+    // Breadcrumb: persistent "where am I" cue, replaces the tab bar.
+    let crumbs = if s.tab == 0 {
+        Line::from(Span::styled(" Overview", Style::new().fg(TITLE)))
+    } else {
+        Line::from(vec![
+            Span::styled(" ‹ Overview", Style::new().fg(DIM)),
+            Span::styled(" / ", Style::new().fg(DIM)),
+            Span::styled(TAB_LABELS[s.tab], Style::new().fg(BRIGHT).bold()),
+        ])
+    };
+    f.render_widget(Paragraph::new(crumbs), rows[0]);
 
     let area = rows[1];
     let m = s.collector.latest.as_ref();
@@ -78,46 +148,30 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             };
 
-            let card_height = if area.height >= 22 {
-                (area.height / 4).clamp(7, 14)
-            } else {
-                area.height / 2
-            };
-            let rows = Layout::vertical([
-                Constraint::Length(card_height),
-                Constraint::Length(card_height),
-                Constraint::Min(0),
-            ]).split(area);
-            let top = Layout::horizontal([
-                Constraint::Percentage(33),
-                Constraint::Percentage(34),
-                Constraint::Percentage(33),
-            ]).split(rows[0]);
-            let bottom = Layout::horizontal([
-                Constraint::Percentage(33),
-                Constraint::Percentage(34),
-                Constraint::Percentage(33),
-            ]).split(rows[1]);
+            let lay = overview_layout(area);
+            let cards = lay.cards;
+            let top = [cards[0], cards[1], cards[2]];
+            let bottom = [cards[3], cards[4], cards[5]];
 
             let cpu_pct = m.cpu_usage_pct * 100.0;
             components::stat(f, top[0], "◉ CPU",
                 format!("{cpu_pct:.0}%"),
-                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power));
+                format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power), s.focus == 0);
             components::mini_history(f, top[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
             let gpu_pct = m.gpu_usage.1 * 100.0;
             components::stat(f, top[1], "◈ GPU",
                 format!("{gpu_pct:.0}%"),
-                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power));
+                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 1);
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
                 Some(a) => components::stat(f, top[2], "▣ Memory pressure",
                     a.pressure_str().to_string(),
-                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct())), 
+                    format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct()), s.focus == 2),
                 None => components::stat(f, top[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
-                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9)),
+                    format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
             }
             components::mini_history(f, top[2], &h.memory_pressure.to_vec(), 100.0, HistoryKind::Memory);
 
@@ -126,12 +180,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let hot = ct.max(gt);
             components::stat(f, bottom[0], "° Temp",
                 format!("{ct:.0} °C"),
-                format!("GPU {gt:.0} °C   peak {hot:.0} °C"));
+                format!("GPU {gt:.0} °C   peak {hot:.0} °C"), s.focus == 3);
             components::mini_history(f, bottom[0], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
             components::stat(f, bottom[1], "⚡ Power",
                 format!("{:.1} W", m.all_power),
-                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power));
+                format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power), s.focus == 4);
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
             components::mini_history(f, bottom[1], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
@@ -140,21 +194,17 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
-                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)));
+                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)), s.focus == 5);
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
-                    "fanless Mac".to_string());
+                    "fanless Mac".to_string(), s.focus == 5);
             }
 
-            if rows[2].height >= 4 {
-                let sections = Layout::horizontal([
-                    Constraint::Percentage(65),
-                    Constraint::Min(0),
-                ]).split(rows[2]);
+            if lay.processes.height >= 4 {
                 let process_panel = components::panel("▤ Processes · top CPU");
-                let process_inner = process_panel.inner(sections[0]);
-                f.render_widget(process_panel, sections[0]);
+                let process_inner = process_panel.inner(lay.processes);
+                f.render_widget(process_panel, lay.processes);
                 let name_width = process_inner.width.saturating_sub(13) as usize;
                 let mut lines = vec![Line::from(Span::styled(
                     format!("{:<name_width$} {:>5} {:>5}", "Name", "CPU", "MEM"), Style::new().fg(crate::theme::TITLE),
@@ -169,7 +219,6 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 f.render_widget(Paragraph::new(lines), process_inner);
 
                 // Keep core-cluster history on the CPU detail tab.
-                let chart_rows = Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).split(sections[1]);
                 let rx = h.net_rx.last().copied().unwrap_or(0.0);
                 let tx = h.net_tx.last().copied().unwrap_or(0.0);
                 let rate = |bps: f32| if bps >= 1e6 { format!("{:.1} MB/s", bps / 1e6) } else { format!("{:.0} KB/s", bps / 1e3) };
@@ -177,7 +226,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, chart_rows[0], "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
+                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -185,7 +234,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let write_history = h.disk_write.to_vec();
                 let disk_io: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(read, write)| read + write).collect();
                 let disk_max = disk_io.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, chart_rows[1], "DISK I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power);
+                components::overview_chart(f, lay.disk, "Disk I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power);
             }
         }
         "CPU" => {
@@ -400,7 +449,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                         let filled = (pct.clamp(0.0, 1.0) * 12.0).round() as usize;
                         Line::from(vec![
                             Span::styled(format!("{label:<10} {:>5.2} GB  ", gb(value)), Style::new().fg(BRIGHT)),
-                            Span::styled("●".repeat(filled), Style::new().fg(crate::theme::ACCENT)),
+                            Span::styled("●".repeat(filled), Style::new().fg(ACCENT)),
                             Span::styled("○".repeat(12 - filled), Style::new().fg(DIM)),
                             Span::styled(format!(" {:>3.0}%", pct * 100.0), Style::new().fg(DIM)),
                         ])
@@ -563,10 +612,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     }
 
     let footer = Paragraph::new(Line::from(Span::styled(
-        if TABS[s.tab] == "PROCESSES" {
-            " j/k move  / filter  Enter CPU/MEM  Esc clear  1-9 tabs  q quit".to_string()
+        if s.tab == 0 {
+            format!(" ↑↓←→ focus   Enter open   / processes   +/- {}ms   q quit", s.interval_ms)
+        } else if TABS[s.tab] == "PROCESSES" {
+            " j/k move  / filter  Enter CPU/MEM  Esc back  q quit".to_string()
         } else {
-            format!(" {}    1-9 tabs  / processes  +/- {}ms  q quit", TAB_LABELS[s.tab], s.interval_ms)
+            format!(" Esc back   1-9 views   +/- {}ms   q quit", s.interval_ms)
         },
         Style::new().fg(DIM),
     )));

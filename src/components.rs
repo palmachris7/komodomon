@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Widget};
 
 use std::sync::OnceLock;
 
-use crate::theme::{BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
+use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
 use crate::theme::{cpu_palette, memory_palette, power_palette, temp_palette, usage_color};
 use crate::widgets::{BrailleChart, ChartMode, GradientGauge};
 
@@ -82,17 +82,24 @@ pub fn dual_gauge(area: Rect, buf: &mut Buffer, a: (&str, f32), b: (&str, f32), 
 
 /// Mini stat panel, calm: big soft-white value + dim detail. Used by OVERVIEW.
 /// Color lives in the detail tabs, not here.
+/// `focused` lights the border so the card reads as selectable.
 pub fn stat(
     frame: &mut ratatui::Frame,
     area: Rect,
     title: &str,
     big: String,
     small: String,
+    focused: bool,
 ) {
-    let b = panel(title);
+    use ratatui::widgets::Paragraph;
+    let border = if focused { ACCENT } else { BORDER_NORMAL };
+    let title_style = if focused { Style::new().fg(BRIGHT).bold() } else { Style::new().fg(TITLE) };
+    let b = Block::bordered()
+        .border_type(BorderType::Plain)
+        .border_style(Style::new().fg(border))
+        .title(Span::styled(format!(" {title} "), title_style));
     let inner = b.inner(area);
     frame.render_widget(b, area);
-    use ratatui::widgets::Paragraph;
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(big, Style::new().fg(BRIGHT).bold())),

@@ -18,6 +18,8 @@ pub const TAB_LABELS: [&str; 10] =
 pub struct AppState {
     pub running: bool,
     pub tab: usize,
+    /// Focused overview card (0..5). Stays put when returning from a detail view.
+    pub focus: usize,
     pub interval_ms: u64,
     pub collector: MetricsCollector,
     pub fans: FanTelemetry,
@@ -36,6 +38,7 @@ impl AppState {
         Self {
             running: true,
             tab: 0,
+            focus: 0,
             interval_ms,
             collector,
             fans: FanTelemetry::new(),
@@ -60,9 +63,23 @@ impl AppState {
                 && let event = event::read()? {
                     if let Event::Mouse(mouse) = event {
                         if matches!(mouse.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-                            let tab_area = ratatui::layout::Rect::new(0, 0, t.size()?.width, 3);
-                            if let Some(tab) = crate::ui::tab_at(mouse.column, mouse.row, tab_area) {
-                                self.tab = tab;
+                            let size = t.size()?;
+                            let content = ratatui::layout::Rect::new(
+                                0,
+                                1,
+                                size.width,
+                                size.height.saturating_sub(2),
+                            );
+                            if self.tab == 0 {
+                                if let Some(card) = crate::ui::card_at(mouse.column, mouse.row, content) {
+                                    self.focus = card;
+                                    self.tab = crate::ui::CARD_TABS[card];
+                                } else if let Some(tab) = crate::ui::panel_at(mouse.column, mouse.row, content) {
+                                    self.tab = tab;
+                                }
+                            } else if mouse.row == 0 {
+                                // Click the breadcrumb to go back.
+                                self.tab = 0;
                             }
                         }
                         continue;
@@ -92,20 +109,15 @@ impl AppState {
                         {
                             self.running = false
                         }
-                        KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
-                        KeyCode::BackTab => {
-                            self.tab = (self.tab + TABS.len() - 1) % TABS.len()
-                        }
-                        KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
-                        KeyCode::Left => {
-                            self.tab = (self.tab + TABS.len() - 1) % TABS.len()
-                        }
                         KeyCode::Char(c @ '1'..='9') => {
                             let i = (c as usize) - ('1' as usize);
                             if i < TABS.len() {
                                 self.tab = i;
                             }
                         }
+                        KeyCode::Char('0') => self.tab = 0,
+                        KeyCode::Right if self.tab == 0 && self.focus % 3 < 2 => self.focus += 1,
+                        KeyCode::Left if self.tab == 0 && self.focus % 3 > 0 => self.focus -= 1,
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.interval_ms = (self.interval_ms + 500).min(10000);
                             self.collector
@@ -121,17 +133,23 @@ impl AppState {
                             self.processes.filter_mode = true;
                         }
                         KeyCode::Enter => {
-                            if TABS[self.tab] == "PROCESSES" {
+                            if self.tab == 0 {
+                                self.tab = crate::ui::CARD_TABS[self.focus.min(5)];
+                            } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.sort_mem = !self.processes.sort_mem;
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            if TABS[self.tab] == "PROCESSES" {
+                            if self.tab == 0 && self.focus >= 3 {
+                                self.focus -= 3;
+                            } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if TABS[self.tab] == "PROCESSES" {
+                            if self.tab == 0 && self.focus < 3 {
+                                self.focus += 3;
+                            } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
                             }
                         }
@@ -146,8 +164,12 @@ impl AppState {
                             }
                         }
                         KeyCode::Esc => {
-                            self.processes.filter.clear();
-                            self.processes.selected = 0;
+                            if self.tab != 0 {
+                                self.tab = 0;
+                            } else {
+                                self.processes.filter.clear();
+                                self.processes.selected = 0;
+                            }
                         }
                         _ => {}
                     }
