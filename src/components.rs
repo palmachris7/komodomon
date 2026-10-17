@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, BorderType, Widget};
 
 use std::sync::OnceLock;
 
-use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, GradientPalette};
+use crate::theme::{BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
 use crate::theme::{cpu_palette, memory_palette, power_palette, temp_palette, usage_color};
 use crate::widgets::{BrailleChart, ChartMode, GradientGauge};
 
@@ -16,7 +16,7 @@ pub fn panel(title: &str) -> Block<'_> {
     Block::bordered()
         .border_type(BorderType::Plain)
         .border_style(Style::new().fg(BORDER_NORMAL))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(TITLE)))
 }
 
 static CPU_PAL: OnceLock<GradientPalette> = OnceLock::new();

@@ -6,7 +6,9 @@ pub const COOL: Color = Color::Rgb(0, 255, 135);
 pub const WARM: Color = Color::Rgb(255, 215, 0);
 pub const HOT: Color = Color::Rgb(255, 95, 95);
 pub const DIM: Color = Color::Rgb(110, 110, 130);
-pub const BORDER_NORMAL: Color = Color::Rgb(60, 60, 80);
+pub const BORDER_NORMAL: Color = Color::Rgb(92, 100, 128);
+// Nord frost blue — soft but clearly visible on dark terminals.
+pub const TITLE: Color = Color::Rgb(136, 192, 208);
 pub const GAUGE_BG: Color = Color::Rgb(30, 30, 40);
 pub const BRIGHT: Color = Color::Rgb(210, 220, 235);
 

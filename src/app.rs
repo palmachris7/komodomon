@@ -11,6 +11,9 @@ use crate::processes::ProcessState;
 pub const TABS: [&str; 10] = [
     "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "DISK", "THERMALS", "FANS", "PROCESSES",
 ];
+/// Display labels: sentence case, acronyms kept uppercase.
+pub const TAB_LABELS: [&str; 10] =
+    ["Overview", "CPU", "GPU", "Mem", "Power", "Net", "Disk", "Thermals", "Fans", "Processes"];
 
 pub struct AppState {
     pub running: bool,
@@ -57,7 +60,7 @@ impl AppState {
                 && let event = event::read()? {
                     if let Event::Mouse(mouse) = event {
                         if matches!(mouse.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-                            let tab_area = ratatui::layout::Rect::new(0, 1, t.size()?.width, 3);
+                            let tab_area = ratatui::layout::Rect::new(0, 0, t.size()?.width, 3);
                             if let Some(tab) = crate::ui::tab_at(mouse.column, mouse.row, tab_area) {
                                 self.tab = tab;
                             }

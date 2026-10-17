@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{AppState, TABS};
+use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
 use crate::theme::{ACCENT, BRIGHT, DIM, temp_color};
 
@@ -15,7 +15,7 @@ fn hot_fallback(a: f32, b: f32) -> f32 {
 fn tab_rects(area: ratatui::layout::Rect) -> Vec<ratatui::layout::Rect> {
     let mut x = area.x;
     let mut y = area.y;
-    TABS.iter().map(|tab| {
+    TAB_LABELS.iter().map(|tab| {
         let width = tab.len() as u16 + 2;
         if x > area.x && x.saturating_add(width) > area.right() {
             x = area.x;
@@ -51,23 +51,14 @@ mod tab_tests {
 
 pub fn draw(f: &mut Frame, s: &AppState) {
     let rows = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Length(3),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(f.area());
 
-    let header = Line::from(vec![
-        Span::styled(" KOMODOMON ", Style::new().fg(ratatui::style::Color::Black).bg(ACCENT).bold()),
-        Span::raw(" "),
-        Span::styled(s.chip_name.clone(), Style::new().fg(BRIGHT).bold()),
-        Span::raw("  "),
-        Span::styled(" LIVE ", Style::new().fg(crate::theme::COOL)),
-    ]);
-    f.render_widget(Paragraph::new(header), rows[0]);
-
-    for (index, (tab, rect)) in TABS.iter().zip(tab_rects(rows[1])).enumerate() {
+    let tabs_area = rows[0];
+    for (index, (tab, rect)) in TAB_LABELS.iter().zip(tab_rects(tabs_area)).enumerate() {
         let style = if index == s.tab {
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
@@ -76,7 +67,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         f.render_widget(Paragraph::new(format!(" {tab} ")).style(style), rect);
     }
 
-    let area = rows[2];
+    let area = rows[1];
     let m = s.collector.latest.as_ref();
     let h = &s.collector.history;
 
@@ -103,9 +94,9 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 Constraint::Percentage(33),
             ]).split(rows[0]);
             let bottom = Layout::horizontal([
-                Constraint::Percentage(50),
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
+                Constraint::Percentage(33),
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
             ]).split(rows[1]);
 
             let cpu_pct = m.cpu_usage_pct * 100.0;
@@ -121,10 +112,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
-                Some(a) => components::stat(f, top[2], "▣ MEMORY PRESSURE",
-                    a.pressure_str().to_uppercase(),
+                Some(a) => components::stat(f, top[2], "▣ Memory pressure",
+                    a.pressure_str().to_string(),
                     format!("Used {:.1}/{:.1} GB · {:.0}%", a.used as f64 / 1e9, a.total as f64 / 1e9, a.used_pct())), 
-                None => components::stat(f, top[2], "▣ RAM",
+                None => components::stat(f, top[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
                     format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9)),
             }
@@ -133,12 +124,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
             let hot = ct.max(gt);
-            components::stat(f, bottom[0], "° TEMP",
+            components::stat(f, bottom[0], "° Temp",
                 format!("{ct:.0} °C"),
                 format!("GPU {gt:.0} °C   peak {hot:.0} °C"));
             components::mini_history(f, bottom[0], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
-            components::stat(f, bottom[1], "⚡ POWER",
+            components::stat(f, bottom[1], "⚡ Power",
                 format!("{:.1} W", m.all_power),
                 format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power));
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
@@ -147,26 +138,26 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             if s.fans.available && !s.fans.fans.is_empty() {
                 let f0 = &s.fans.fans[0];
                 let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
-                components::stat(f, bottom[2], "◌ FANS",
+                components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
                     format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)));
             } else {
-                components::stat(f, bottom[2], "◌ FANS",
+                components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
                     "fanless Mac".to_string());
             }
 
             if rows[2].height >= 4 {
                 let sections = Layout::horizontal([
-                    Constraint::Length(if rows[2].width >= 100 { 48 } else { rows[2].width * 45 / 100 }),
+                    Constraint::Percentage(65),
                     Constraint::Min(0),
                 ]).split(rows[2]);
-                let process_panel = components::panel("▤ PROCESSES · TOP CPU");
+                let process_panel = components::panel("▤ Processes · top CPU");
                 let process_inner = process_panel.inner(sections[0]);
                 f.render_widget(process_panel, sections[0]);
                 let name_width = process_inner.width.saturating_sub(13) as usize;
                 let mut lines = vec![Line::from(Span::styled(
-                    format!("{:<name_width$} {:>5} {:>5}", "NAME", "CPU", "MEM"), Style::new().fg(ACCENT),
+                    format!("{:<name_width$} {:>5} {:>5}", "Name", "CPU", "MEM"), Style::new().fg(crate::theme::TITLE),
                 ))];
                 lines.extend(s.processes.procs.iter().take(process_inner.height.saturating_sub(1) as usize).map(|p| {
                     let name: String = p.name.chars().take(name_width).collect();
@@ -186,7 +177,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, chart_rows[0], "NETWORK", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
+                components::overview_chart(f, chart_rows[0], "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -330,7 +321,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             }
             let rx0 = h.net_rx.last().copied().unwrap_or(0.0) as f64;
             let tx0 = h.net_tx.last().copied().unwrap_or(0.0) as f64;
-            let title = format!("NET  ↓ {}  ↑ {}", fmt_rate(rx0), fmt_rate(tx0));
+            let title = format!("Net  ↓ {}  ↑ {}", fmt_rate(rx0), fmt_rate(tx0));
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -377,7 +368,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             }
             let read = s.collector.disk_read_bps;
             let write = s.collector.disk_write_bps;
-            let title = format!("DISK I/O  R {}  W {}", fmt_rate(read), fmt_rate(write));
+            let title = format!("Disk I/O  R {}  W {}", fmt_rate(read), fmt_rate(write));
             let border = components::panel(&title);
             let inner = border.inner(area);
             f.render_widget(border, area);
@@ -395,7 +386,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         "MEM" => {
             let am = s.collector.latest_mem.as_ref();
             let app_pct = am.map(|a| a.used as f64 / a.total.max(1) as f64 * 100.0).unwrap_or(0.0);
-            let title = format!("▣ MEM  used {app_pct:.0}% — swap {:.1}GB", m.map(|m| m.memory.swap_usage as f64 / 1e9).unwrap_or(0.0));
+            let title = format!("▣ Memory  used {app_pct:.0}% — swap {:.1}GB", m.map(|m| m.memory.swap_usage as f64 / 1e9).unwrap_or(0.0));
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -414,12 +405,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                             Span::styled(format!(" {:>3.0}%", pct * 100.0), Style::new().fg(DIM)),
                         ])
                     };
-                    lines.push(Line::from(Span::styled(format!("TOTAL      {:.2} GB", gb(a.total)), Style::new().fg(BRIGHT).bold())));
+                    lines.push(Line::from(Span::styled(format!("Total      {:.2} GB", gb(a.total)), Style::new().fg(BRIGHT).bold())));
                     lines.push(meter("Used", a.used, a.total));
                     lines.push(meter("Available", available, a.total));
                     lines.push(meter("Cached", a.cached, a.total));
                     lines.push(meter("Free", a.free, a.total));
-                    lines.push(Line::from(Span::styled(format!("SWAP  {:.2} GB", gb(a.swap_total)), Style::new().fg(BRIGHT).bold())));
+                    lines.push(Line::from(Span::styled(format!("Swap  {:.2} GB", gb(a.swap_total)), Style::new().fg(BRIGHT).bold())));
                     lines.push(meter("Used", a.swap_used, a.swap_total));
                     lines.push(meter("Free", a.swap_total.saturating_sub(a.swap_used), a.swap_total));
                     lines.push(Line::from(Span::styled(format!("App {:.1} · Wired {:.1} · Compressed {:.1} GB   Pressure {}", gb(a.app), gb(a.wired), gb(a.compressed), a.pressure_str()), Style::new().fg(DIM))));
@@ -433,7 +424,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             }
         }
         "POWER" => {
-            let title = format!("⚡ POWER  {:.1}W total", m.map(|m| m.all_power).unwrap_or(0.0));
+            let title = format!("⚡ Power  {:.1}W total", m.map(|m| m.all_power).unwrap_or(0.0));
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -459,7 +450,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         }
         "THERMALS" => {
             let ct0 = m.map(|m| m.temp.cpu_temp_avg).unwrap_or(0.0);
-            let title = format!("° TEMP  CPU {ct0:.0}°C");
+            let title = format!("° Temp  CPU {ct0:.0}°C");
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -493,13 +484,13 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         }
         "FANS" => {
             if !s.fans.available || s.fans.fans.is_empty() {
-                let b = components::panel("◌ FANS · READ-ONLY");
+                let b = components::panel("◌ Fans · read-only");
                 let inner = b.inner(area);
                 f.render_widget(b, area);
                 f.render_widget(Paragraph::new("No fans found (fanless Mac?) — nothing to control."), inner);
                 return;
             }
-            let title = format!("◌ FANS · READ-ONLY — {} fan(s)", s.fans.fans.len());
+            let title = format!("◌ Fans · read-only — {} fan(s)", s.fans.fans.len());
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -527,7 +518,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         _ => {
             let n = s.processes.view_len();
             let title = format!(
-                "▤ PROCESSES {} — {n}{}",
+                "▤ Processes {} — {n}{}",
                 if s.processes.sort_mem { "MEM" } else { "CPU" },
                 if s.processes.filter_mode { format!(" — filter: {}▌", s.processes.filter) }
                 else if s.processes.filter.is_empty() { String::new() }
@@ -544,7 +535,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let rows_p = Layout::vertical(vec![Constraint::Length(1); view.len().min(inner.height as usize)]).split(inner);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(format!("{:<7} {:<28} {:>6} {:>9}", "PID", "NAME", "CPU%", "MEM"), Style::new().fg(DIM)),
+                    Span::styled(format!("{:<7} {:<28} {:>6} {:>9}", "PID", "Name", "CPU%", "MEM"), Style::new().fg(DIM)),
                 ])),
                 rows_p[0],
             );
@@ -575,9 +566,26 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         if TABS[s.tab] == "PROCESSES" {
             " j/k move  / filter  Enter CPU/MEM  Esc clear  1-9 tabs  q quit".to_string()
         } else {
-            format!(" {}    1-9 tabs  / processes  +/- {}ms  q quit", TABS[s.tab], s.interval_ms)
+            format!(" {}    1-9 tabs  / processes  +/- {}ms  q quit", TAB_LABELS[s.tab], s.interval_ms)
         },
         Style::new().fg(DIM),
     )));
-    f.render_widget(footer, rows[3]);
+    f.render_widget(footer, rows[2]);
+
+    // Model name + LIVE in the empty right side of the footer.
+    let meta = vec![
+        Span::styled(s.chip_name.clone(), Style::new().fg(BRIGHT).bold()),
+        Span::styled("  LIVE ", Style::new().fg(crate::theme::COOL)),
+    ];
+    let meta_width: u16 = meta.iter().map(|sp| sp.content.chars().count() as u16).sum();
+    let footer_area = rows[2];
+    if meta_width < footer_area.width {
+        let meta_area = ratatui::layout::Rect::new(
+            footer_area.right().saturating_sub(meta_width),
+            footer_area.y,
+            meta_width,
+            1,
+        );
+        f.render_widget(Paragraph::new(Line::from(meta)), meta_area);
+    }
 }
