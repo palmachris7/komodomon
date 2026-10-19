@@ -26,13 +26,11 @@ pub fn panel_focused(title: &str, focused: bool) -> Block<'_> {
 }
 
 static CPU_PAL: OnceLock<GradientPalette> = OnceLock::new();
-static MEM_PAL: OnceLock<GradientPalette> = OnceLock::new();
 static PWR_PAL: OnceLock<GradientPalette> = OnceLock::new();
 
 pub fn gauge(area: Rect, buf: &mut Buffer, ratio: f32, label: String, kind: GaugeKind) {
     let pal: &'static GradientPalette = match kind {
         GaugeKind::Cpu => CPU_PAL.get_or_init(cpu_palette),
-        GaugeKind::Memory => MEM_PAL.get_or_init(memory_palette),
         GaugeKind::Power => PWR_PAL.get_or_init(power_palette),
     };
     GradientGauge::new(ratio.clamp(0.0, 1.0), label, pal).render(area, buf);
@@ -41,7 +39,6 @@ pub fn gauge(area: Rect, buf: &mut Buffer, ratio: f32, label: String, kind: Gaug
 #[derive(Clone, Copy)]
 pub enum GaugeKind {
     Cpu,
-    Memory,
     Power,
 }
 

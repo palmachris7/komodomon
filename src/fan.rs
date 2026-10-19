@@ -108,6 +108,8 @@ pub fn read_mode(smc: &Smc, fan: &Fan) -> FanMode {
     }
 }
 
+// ponytail: Phase 4 write path, kept read-only until the sudo/confirm backend lands.
+#[allow(dead_code)]
 pub fn write_mode(smc: &Smc, fan: &Fan, manual: bool) -> Result<(), SmcError> {
     match &fan.md_key {
         Some(md) => smc.write(md, &[manual as u8]),
@@ -123,6 +125,7 @@ fn force_bits(smc: &Smc) -> Result<u16, SmcError> {
     Ok(u16::from_be_bytes([v.bytes[0], v.bytes[1]]))
 }
 
+#[allow(dead_code)]
 fn set_force_bit(smc: &Smc, index: u32, on: bool) -> Result<(), SmcError> {
     let bits = force_bits(smc)?;
     let new = if on {
@@ -133,6 +136,7 @@ fn set_force_bit(smc: &Smc, index: u32, on: bool) -> Result<(), SmcError> {
     smc.write("FS! ", &new.to_be_bytes())
 }
 
+#[allow(dead_code)]
 pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
     let info = smc.key_info(crate::smc::fourcc(k)?)?;
     match fourcc_str(info.data_type).as_str() {
@@ -142,6 +146,7 @@ pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
     }
 }
 
+#[allow(dead_code)]
 pub fn tg_key(fan: &Fan) -> String {
     key(fan.index, "Tg")
 }

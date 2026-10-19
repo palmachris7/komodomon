@@ -31,15 +31,19 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     static mach_task_self_: MachPort;
+    #[allow(dead_code)]
     fn geteuid() -> u32;
 }
 
+// ponytail: Phase 4 write path, kept read-only until the sudo/confirm backend lands.
+#[allow(dead_code)]
 pub fn is_root() -> bool {
     unsafe { geteuid() == 0 }
 }
 
 const KERNEL_INDEX_SMC: u32 = 2;
 const CMD_READ_BYTES: u8 = 5;
+#[allow(dead_code)]
 const CMD_WRITE_BYTES: u8 = 6;
 const CMD_READ_INDEX: u8 = 8;
 const CMD_READ_KEYINFO: u8 = 9;
@@ -99,6 +103,7 @@ pub enum SmcError {
     NotPrivileged,
     SmcResult(u8),
     BadData,
+    #[allow(dead_code)]
     Interrupted,
 }
 
@@ -285,6 +290,7 @@ impl Smc {
         })
     }
 
+    #[allow(dead_code)]
     pub fn write(&self, key: &str, data: &[u8]) -> Result<(), SmcError> {
         let k = fourcc(key)?;
         let info = self.key_info(k)?;
