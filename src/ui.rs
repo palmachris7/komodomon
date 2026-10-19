@@ -209,6 +209,39 @@ fn draw_fan_chart(f: &mut Frame, area: Rect, fans: &[crate::fan::Fan], hist: &[V
     chart.render(area, f.buffer_mut());
 }
 
+/// `overview_chart`, but the chart carries one RPM line per fan instead of a
+/// single series. Same box, title and value line, so Thermals reads like CPU.
+fn fan_overview_chart(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    value: String,
+    fans: &[crate::fan::Fan],
+    hist: &[Vec<f32>],
+) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let block = components::panel_focused(title, false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    f.render_widget(
+        Paragraph::new(value).style(Style::new().fg(BRIGHT).bold()),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    if inner.height > 1 {
+        draw_fan_chart(
+            f,
+            Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1),
+            fans,
+            hist,
+        );
+    }
+}
+
 pub fn draw(f: &mut Frame, s: &AppState) {
     let rows = Layout::vertical([
         Constraint::Length(1),
@@ -598,12 +631,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 f.render_widget(Paragraph::new("waiting for sampler…"), inner);
                 return;
             };
-            // Heat on the left, the fans reacting to it on the right.
-            let cols = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(inner);
-
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
+            let fans = &s.fans.fans;
+            let total_rpm: f32 = fans.iter().map(|f| f.actual).sum();
             let sens_line = match &s.fans.temps {
                 Some(t) => {
                     let hs = t
@@ -615,7 +646,15 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 }
                 None => "SMC unavailable".into(),
             };
-            let lv = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).split(cols[0]);
+
+            // Same skeleton as the CPU view: 2-line header, two boxed charts
+            // side by side, the numbers spelled out underneath.
+            let v = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Percentage(55),
+                Constraint::Min(3),
+            ])
+            .split(inner);
             f.render_widget(
                 Paragraph::new(vec![
                     Line::from(vec![
@@ -626,46 +665,51 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     ]),
                     Line::from(Span::styled(sens_line, Style::new().fg(DIM))),
                 ]),
-                lv[0],
+                v[0],
             );
-            components::history(lv[1], f.buffer_mut(), &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
-            if !s.fans.available || s.fans.fans.is_empty() {
-                f.render_widget(
-                    Paragraph::new(Span::styled("No fans (fanless Mac?)", Style::new().fg(DIM))),
-                    cols[1],
-                );
+            let boxes = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(v[1]);
+            components::overview_chart(
+                f,
+                boxes[0],
+                "TEMPERATURE",
+                format!("{ct:.1} °C"),
+                &h.cpu_temp.to_vec(),
+                100.0,
+                HistoryKind::Temp,
+                false,
+            );
+            let fan_value = if fans.is_empty() {
+                "no fans".to_string()
+            } else if total_rpm < 1.0 {
+                "passive".to_string()
+            } else {
+                format!("{total_rpm:.0} RPM")
+            };
+            fan_overview_chart(f, boxes[1], "FANS", fan_value, fans, &s.fans.rpm_hist);
+
+            if fans.is_empty() {
                 return;
             }
 
-            // Fans: table · per-fan history · braille RPM line (one per fan),
-            // the same chart the old Fans card carried.
-            let n = s.fans.fans.len() as u16;
-            let rv = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(n),
-                Constraint::Length(1),
-                Constraint::Length(n),
-                Constraint::Length(1),
-                Constraint::Min(3),
-            ])
-            .split(cols[1]);
-
+            // Under the boxes: one row per fan, then what its window did.
+            let n = fans.len() as u16;
+            let rest = Layout::vertical([Constraint::Length(n + 1), Constraint::Min(0)]).split(v[2]);
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!(
-                        "{:<9}{:>7}  {:<10}{:>5}  {:<6}  {}",
+                        "{:<10}{:>7}  {:<14}{:>5}  {:<7}{}",
                         "Fan", "RPM", "Load", "%", "Mode", "Range"
                     ),
                     Style::new().fg(DIM),
                 ))),
-                rv[0],
+                Rect::new(rest[0].x, rest[0].y, rest[0].width, 1),
             );
-
-            let bar_w = 10usize;
-            for (i, fan) in s.fans.fans.iter().enumerate() {
-                let row = rv[1].y + i as u16;
-                if row >= rv[1].bottom() {
+            let bar_w = 14usize;
+            for (i, fan) in fans.iter().enumerate() {
+                let row = rest[0].y + 1 + i as u16;
+                if row >= rest[0].bottom() {
                     break;
                 }
                 let mode = crate::fans::FanTelemetry::mode_str(fan);
@@ -673,49 +717,62 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let color = usage_color(ratio * 100.0);
                 let filled = (ratio * bar_w as f32).round() as usize;
                 let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-                let name: String = fan.name.chars().take(9).collect();
+                let name: String = fan.name.chars().take(10).collect();
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{name:<9}"), Style::new().fg(BRIGHT).bold()),
+                        Span::styled(format!("{name:<10}"), Style::new().fg(BRIGHT).bold()),
                         Span::styled(format!("{:>7.0}", fan.actual), Style::new().fg(color).bold()),
                         Span::styled("  ", Style::new()),
-                        Span::styled(format!("{bar:<10}"), Style::new().fg(color)),
+                        Span::styled(format!("{bar:<14}"), Style::new().fg(color)),
                         Span::styled(format!("{:>5.0}  ", ratio * 100.0), Style::new().fg(DIM)),
                         Span::styled(
-                            format!("{mode:<6}"),
+                            format!("{mode:<7}"),
                             Style::new().fg(if mode == "AUTO" { DIM } else { WARM }),
                         ),
-                        Span::styled(format!("  {:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
+                        Span::styled(format!("{:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
                     ])),
-                    Rect::new(rv[1].x, row, rv[1].width, 1),
+                    Rect::new(rest[0].x, row, rest[0].width, 1),
                 );
             }
 
-            for (i, fan) in s.fans.fans.iter().enumerate() {
-                let row = rv[3].y + i as u16;
-                if row >= rv[3].bottom() {
+            for (i, fan) in fans.iter().enumerate() {
+                let row = rest[1].y + i as u16;
+                if row >= rest[1].bottom() {
                     break;
                 }
                 let hist = s.fans.rpm_hist.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                let avg = if hist.is_empty() { fan.actual } else { hist.iter().sum::<f32>() / hist.len() as f32 };
+                let avg = if hist.is_empty() {
+                    fan.actual
+                } else {
+                    hist.iter().sum::<f32>() / hist.len() as f32
+                };
                 let peak = hist.iter().copied().fold(fan.actual, f32::max);
                 let floor = hist.iter().copied().fold(fan.actual, f32::min);
-                let name: String = fan.name.chars().take(9).collect();
+                // Net move across the window, not against its own average.
+                let delta = fan.actual - hist.first().copied().unwrap_or(fan.actual);
+                let (trend, trend_color) = if hist.len() < 3 || delta.abs() < 25.0 {
+                    ("steady ", DIM)
+                } else if delta > 0.0 {
+                    ("rising ", WARM)
+                } else {
+                    ("falling", crate::theme::COOL)
+                };
+                let name: String = fan.name.chars().take(10).collect();
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{name:<9} "), Style::new().fg(DIM)),
+                        Span::styled(format!("{name:<10} "), Style::new().fg(DIM)),
                         Span::styled(format!("avg {:>5.0}", avg), Style::new().fg(DIM)),
                         Span::styled(
-                            format!("  peak {:>5.0}", peak),
+                            format!("   peak {:>5.0}", peak),
                             Style::new().fg(usage_color(peak / fan.max.max(1.0) * 100.0)),
                         ),
-                        Span::styled(format!("  min {:>5.0}", floor), Style::new().fg(DIM)),
+                        Span::styled(format!("   min {:>5.0}", floor), Style::new().fg(DIM)),
+                        Span::styled(format!("   target {:>5.0}", fan.target), Style::new().fg(DIM)),
+                        Span::styled(format!("   {trend}"), Style::new().fg(trend_color)),
                     ])),
-                    Rect::new(rv[3].x, row, rv[3].width, 1),
+                    Rect::new(rest[1].x, row, rest[1].width, 1),
                 );
             }
-
-            draw_fan_chart(f, rv[5], &s.fans.fans, &s.fans.rpm_hist);
         }
         _ => {
             let n = s.processes.view_len();
@@ -800,5 +857,6 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     // Focus is drawn as an accent border by the widgets themselves,
     // so the panel title stays readable.
 }
+
 
 

@@ -163,14 +163,26 @@ thermal story.
 
 ```text
 ┌ ◌ Thermals  44°C ────────────────────────────────────────────────────┐
-│ CPU 43.6°C   GPU 44.2°C   Fan       RPM  Load     %  Mode    Range   │
-│ SMC 279 sensors           Left Fan    0  ░░░░░░   0  SYSTEM  2317–7826
-│ avg 43.0°C  hot TVMr 82.1 Right Fan   0  ░░░░░░   0  SYSTEM  2317–7826
-│                           Left Fan  avg 0  peak 0  min 0            │
-│  ── temp history ──       Right Fan avg 0  peak 0  min 0            │
-│                           ── RPM braille, one line per fan ──       │
+│ CPU 43.6°C    GPU 44.2°C                                             │
+│ SMC 279 sensors  avg 43.0°C  hot TVMr 82.1°C                         │
+│ ┌ TEMPERATURE ───────┐ ┌ FANS ────────────────┐                      │
+│ │ 43.6 °C            │ │ 2400 RPM             │                      │
+│ │ ⣀⠤⣀⠤⠤⣀⠤⣀⠤⣀⠤     │ │ ⣀⠤⣀⠤⠤⣀⠤⣀⠤⣀⠤⣀⠤⣀⠤      │  ← one line per fan │
+│ └────────────────────┘ └──────────────────────┘                      │
+│ Fan        RPM  Load              %  Mode    Range                   │
+│ Left Fan  2400  █████░░░░░░░░░   52  SYSTEM  2317–7826               │
+│ Right Fan 2400  █████░░░░░░░░░   52  SYSTEM  2317–7826               │
+│ Left Fan   avg 2310   peak 2600   min 1800   target 2400   steady   │
+│ Right Fan  avg 2310   peak 2600   min 1800   target 2400   steady   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
+
+The skeleton matches the CPU view: 2-line header, two boxed charts side by side,
+numbers underneath. `fan_overview_chart` is `overview_chart` with the fan chart
+inside, so the FANS box carries one coloured line per fan.
+
+The `steady`/`rising`/`falling` column is the net move across the window (last
+sample vs the oldest one still buffered), not a comparison against its own average.
 
 Two temperature sources are shown deliberately and labelled: macmon die averages
 (`CPU` / `GPU`) and the full SMC `T*` scan (`SMC  N sensors  avg  hot`). They are
