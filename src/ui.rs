@@ -175,6 +175,28 @@ mod layout_tests {
     }
 }
 
+/// Two-line RPM sparkline (one per fan), shared by the Overview card and
+/// the Fans detail. Both lines share a max so heights are comparable.
+fn draw_fan_chart(f: &mut Frame, area: Rect, fans: &[crate::fan::Fan], hist: &[Vec<f32>]) {
+    let Some(first) = hist.first() else { return };
+    let Some(f0) = fans.first() else { return };
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let max = fans.iter().map(|x| x.max).fold(1.0, f32::max);
+    let color_of = |h: &[f32], fan_max: f32| {
+        let last = h.last().copied().unwrap_or(0.0);
+        usage_color((last / fan_max.max(1.0) * 100.0).clamp(0.0, 100.0))
+    };
+    let mut chart = crate::widgets::BrailleChart::new(first, crate::widgets::ChartMode::Sparkline)
+        .max(max)
+        .color(color_of(first, f0.max));
+    if let (Some(second), Some(f1)) = (hist.get(1), fans.get(1)) {
+        chart = chart.series(second, color_of(second, f1.max));
+    }
+    chart.render(area, f.buffer_mut());
+}
+
 pub fn draw(f: &mut Frame, s: &AppState) {
     let rows = Layout::vertical([
         Constraint::Length(1),
@@ -258,31 +280,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
                     format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
-                // One full-height chart; a line per fan, height = RPM.
-                // Shared max so the two lines are directly comparable.
-                if let Some(first) = s.fans.rpm_hist.first() {
-                    let inner = components::panel("").inner(bottom[2]);
-                    let chart =
-                        Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
-                    let max = s.fans.fans.iter().map(|x| x.max).fold(1.0, f32::max);
-                    let color_of = |hist: &[f32], fan_max: f32| {
-                        let last = hist.last().copied().unwrap_or(0.0);
-                        usage_color((last / fan_max.max(1.0) * 100.0).clamp(0.0, 100.0))
-                    };
-                    let c0 = &s.fans.fans[0];
-                    let mut c = crate::widgets::BrailleChart::new(
-                        first,
-                        crate::widgets::ChartMode::Sparkline,
-                    )
-                    .max(max)
-                    .color(color_of(first, c0.max));
-                    if let (Some(second), Some(f1)) =
-                        (s.fans.rpm_hist.get(1), s.fans.fans.get(1))
-                    {
-                        c = c.series(second, color_of(second, f1.max));
-                    }
-                    c.render(chart, f.buffer_mut());
-                }
+                let inner = components::panel("").inner(bottom[2]);
+                let chart =
+                    Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
+                draw_fan_chart(f, chart, &s.fans.fans, &s.fans.rpm_hist);
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
@@ -632,21 +633,32 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let inner = b.inner(area);
             f.render_widget(b, area);
 
-            // Table: name · RPM · load bar · % · mode · range.
+            // Table: name · RPM · load bar · % · mode · range, then a
+            // history summary per fan, then the shared braille chart.
+            let n = s.fans.fans.len() as u16;
+            let chunks = Layout::vertical([
+                Constraint::Length(1), // header
+                Constraint::Length(n), // table rows
+                Constraint::Length(1), // spacer
+                Constraint::Length(n), // per-fan summary
+                Constraint::Length(1), // spacer
+                Constraint::Min(3),    // chart
+            ])
+            .split(inner);
+
             let header = format!(
                 "{:<12}{:>7}   {:<14}  {:>4}  {:<8}{}",
                 "Fan", "RPM", "Load", "%", "Mode", "Range"
             );
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(header, Style::new().fg(DIM)))),
-                Rect::new(inner.x, inner.y, inner.width, 1),
+                chunks[0],
             );
 
-            let body = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
-            let rows_fan = Layout::vertical(vec![Constraint::Length(1); s.fans.fans.len()]).split(body);
             let bar_w = 14usize;
             for (i, fan) in s.fans.fans.iter().enumerate() {
-                if i >= rows_fan.len() {
+                let row = chunks[1].y + i as u16;
+                if row >= chunks[1].bottom() {
                     break;
                 }
                 let mode = crate::fans::FanTelemetry::mode_str(fan);
@@ -667,9 +679,41 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                         Span::styled(format!("{:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
                         Span::styled(format!("   tgt {:.0}", fan.target), Style::new().fg(DIM)),
                     ])),
-                    rows_fan[i],
+                    Rect::new(chunks[1].x, row, chunks[1].width, 1),
                 );
             }
+
+            for (i, fan) in s.fans.fans.iter().enumerate() {
+                let row = chunks[3].y + i as u16;
+                if row >= chunks[3].bottom() {
+                    break;
+                }
+                let hist = s.fans.rpm_hist.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                let avg = if hist.is_empty() {
+                    fan.actual
+                } else {
+                    hist.iter().sum::<f32>() / hist.len() as f32
+                };
+                let peak = hist.iter().copied().fold(fan.actual, f32::max);
+                let floor = hist.iter().copied().fold(fan.actual, f32::min);
+                let name: String = fan.name.chars().take(12).collect();
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(format!("{name:<12}"), Style::new().fg(DIM)),
+                        Span::styled(format!("now {:>5.0}", fan.actual), Style::new().fg(BRIGHT)),
+                        Span::styled(format!("   avg {:>5.0}", avg), Style::new().fg(DIM)),
+                        Span::styled(
+                            format!("   peak {:>5.0}", peak),
+                            Style::new().fg(usage_color(peak / fan.max.max(1.0) * 100.0)),
+                        ),
+                        Span::styled(format!("   floor {:>5.0}", floor), Style::new().fg(DIM)),
+                        Span::styled(format!("   window {}", hist.len()), Style::new().fg(DIM)),
+                    ])),
+                    Rect::new(chunks[3].x, row, chunks[3].width, 1),
+                );
+            }
+
+            draw_fan_chart(f, chunks[5], &s.fans.fans, &s.fans.rpm_hist);
         }
         _ => {
             let n = s.processes.view_len();
