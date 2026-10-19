@@ -9,12 +9,12 @@ use crate::fans::FanTelemetry;
 use crate::metrics::MetricsCollector;
 use crate::processes::ProcessState;
 
-pub const TABS: [&str; 10] = [
-    "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "DISK", "THERMALS", "FANS", "PROCESSES",
+pub const TABS: [&str; 9] = [
+    "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "DISK", "THERMALS", "PROCESSES",
 ];
 /// Display labels: sentence case, acronyms kept uppercase.
-pub const TAB_LABELS: [&str; 10] =
-    ["Overview", "CPU", "GPU", "Mem", "Power", "Net", "Disk", "Thermals", "Fans", "Processes"];
+pub const TAB_LABELS: [&str; 9] =
+    ["Overview", "CPU", "GPU", "Mem", "Power", "Net", "Disk", "Thermals", "Processes"];
 
 /// Inner content area: 1-row breadcrumb above, 1-row footer below.
 fn content_rect(size: ratatui::layout::Size) -> Rect {

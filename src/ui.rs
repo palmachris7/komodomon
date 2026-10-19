@@ -8,10 +8,6 @@ use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
 use crate::theme::{ACCENT, BRIGHT, DIM, WARM, temp_color, usage_color};
 
-fn hot_fallback(a: f32, b: f32) -> f32 {
-    a.max(b)
-}
-
 /// Overview grid regions, shared by drawing and hit-testing.
 pub struct OverviewLayout {
     /// CPU, GPU, Ram, Thermals, Power.
@@ -23,7 +19,7 @@ pub struct OverviewLayout {
 
 /// Overview focus order (reading order) -> detail tab index.
 /// 0..5 are the stat cards; 5/6/7 are processes / network / disk.
-pub const FOCUS_TABS: [usize; 8] = [1, 2, 3, 7, 4, 9, 5, 6];
+pub const FOCUS_TABS: [usize; 8] = [1, 2, 3, 7, 4, 8, 5, 6];
 
 pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
     let card_height = if area.height >= 22 {
@@ -579,154 +575,132 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         }
         "THERMALS" => {
             let ct0 = m.map(|m| m.temp.cpu_temp_avg).unwrap_or(0.0);
-            let title = format!("° Temp  CPU {ct0:.0}°C");
+            let title = format!("◌ Thermals  {ct0:.0}°C");
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
-            if let Some(m) = m {
-                let ct = m.temp.cpu_temp_avg;
-                let gt = m.temp.gpu_temp_avg;
-                let (sens_line, avg, hot) = match &s.fans.temps {
-                    Some(t) => {
-                        let hs = t.hottest.as_ref().map(|(k, v)| format!("{k} {v:.1}°C")).unwrap_or_else(|| "—".into());
-                        (format!("{} sensors  avg {:.1}°C  hot {}", t.sensor_count(), t.avg, hs), t.avg, t.hottest.as_ref().map(|(_, v)| *v).unwrap_or(hot_fallback(ct, gt)))
-                    }
-                    None => ("SMC unavailable".into(), ct, hot_fallback(ct, gt)),
-                };
-                let v = Layout::vertical([Constraint::Length(2), Constraint::Percentage(55), Constraint::Min(1)]).split(inner);
-                f.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(vec![
-                            Span::styled("CPU ", Style::new().fg(DIM)),
-                            Span::styled(format!("{ct:.1}°C"), Style::new().fg(temp_color(ct)).bold()),
-                            Span::styled("    GPU ", Style::new().fg(DIM)),
-                            Span::styled(format!("{gt:.1}°C"), Style::new().fg(temp_color(gt)).bold()),
-                        ]),
-                        Line::from(Span::styled(sens_line, Style::new().fg(DIM))),
+            let Some(m) = m else {
+                f.render_widget(Paragraph::new("waiting for sampler…"), inner);
+                return;
+            };
+            // Heat on the left, the fans reacting to it on the right.
+            let cols = Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(inner);
+
+            let ct = m.temp.cpu_temp_avg;
+            let gt = m.temp.gpu_temp_avg;
+            let sens_line = match &s.fans.temps {
+                Some(t) => {
+                    let hs = t
+                        .hottest
+                        .as_ref()
+                        .map(|(k, v)| format!("{k} {v:.1}°C"))
+                        .unwrap_or_else(|| "—".into());
+                    format!("{} sensors  avg {:.1}°C  hot {hs}", t.sensor_count(), t.avg)
+                }
+                None => "SMC unavailable".into(),
+            };
+            let lv = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).split(cols[0]);
+            f.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled("CPU ", Style::new().fg(DIM)),
+                        Span::styled(format!("{ct:.1}°C"), Style::new().fg(temp_color(ct)).bold()),
+                        Span::styled("    GPU ", Style::new().fg(DIM)),
+                        Span::styled(format!("{gt:.1}°C"), Style::new().fg(temp_color(gt)).bold()),
                     ]),
-                    v[0],
-                );
-                let buf = f.buffer_mut();
-                components::history(v[1], buf, &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
-                let _ = (avg, hot);
-            }
-        }
-        "FANS" => {
+                    Line::from(Span::styled(sens_line, Style::new().fg(DIM))),
+                ]),
+                lv[0],
+            );
+            components::history(lv[1], f.buffer_mut(), &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
+
             if !s.fans.available || s.fans.fans.is_empty() {
-                let b = components::panel("◌ Fans · read-only");
-                let inner = b.inner(area);
-                f.render_widget(b, area);
-                f.render_widget(Paragraph::new("No fans found (fanless Mac?) — nothing to control."), inner);
+                f.render_widget(
+                    Paragraph::new(Span::styled("No fans (fanless Mac?)", Style::new().fg(DIM))),
+                    cols[1],
+                );
                 return;
             }
-            let title = format!("◌ Fans · read-only — {} fan(s)", s.fans.fans.len());
-            let b = components::panel(&title);
-            let inner = b.inner(area);
-            f.render_widget(b, area);
 
-            // Table: name · RPM · load bar · % · mode · range, then a
-            // history summary per fan, then the shared braille chart.
+            // Fans: table · per-fan history · braille RPM line (one per fan),
+            // the same chart the old Fans card carried.
             let n = s.fans.fans.len() as u16;
-            let chunks = Layout::vertical([
-                Constraint::Length(1), // header
-                Constraint::Length(n), // table rows
-                Constraint::Length(1), // spacer
-                Constraint::Length(n), // per-fan summary
-                Constraint::Length(1), // spacer
-                Constraint::Length(1), // thermal context
-                Constraint::Length(1), // spacer
-                Constraint::Min(3),    // chart
+            let rv = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(n),
+                Constraint::Length(1),
+                Constraint::Length(n),
+                Constraint::Length(1),
+                Constraint::Min(3),
             ])
-            .split(inner);
+            .split(cols[1]);
 
-            let header = format!(
-                "{:<12}{:>7}   {:<14}  {:>4}  {:<8}{}",
-                "Fan", "RPM", "Load", "%", "Mode", "Range"
-            );
             f.render_widget(
-                Paragraph::new(Line::from(Span::styled(header, Style::new().fg(DIM)))),
-                chunks[0],
+                Paragraph::new(Line::from(Span::styled(
+                    format!(
+                        "{:<9}{:>7}  {:<10}{:>5}  {:<6}  {}",
+                        "Fan", "RPM", "Load", "%", "Mode", "Range"
+                    ),
+                    Style::new().fg(DIM),
+                ))),
+                rv[0],
             );
 
-            let bar_w = 14usize;
+            let bar_w = 10usize;
             for (i, fan) in s.fans.fans.iter().enumerate() {
-                let row = chunks[1].y + i as u16;
-                if row >= chunks[1].bottom() {
+                let row = rv[1].y + i as u16;
+                if row >= rv[1].bottom() {
                     break;
                 }
                 let mode = crate::fans::FanTelemetry::mode_str(fan);
-                let full = fan.max.max(1.0);
-                let ratio = (fan.actual / full).clamp(0.0, 1.0);
+                let ratio = (fan.actual / fan.max.max(1.0)).clamp(0.0, 1.0);
                 let color = usage_color(ratio * 100.0);
                 let filled = (ratio * bar_w as f32).round() as usize;
                 let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-                let name: String = fan.name.chars().take(12).collect();
+                let name: String = fan.name.chars().take(9).collect();
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{name:<12}"), Style::new().fg(BRIGHT).bold()),
+                        Span::styled(format!("{name:<9}"), Style::new().fg(BRIGHT).bold()),
                         Span::styled(format!("{:>7.0}", fan.actual), Style::new().fg(color).bold()),
-                        Span::styled("   ", Style::new()),
-                        Span::styled(format!("{bar:<14}"), Style::new().fg(color)),
-                        Span::styled(format!("  {:>4.0}  ", ratio * 100.0), Style::new().fg(DIM)),
-                        Span::styled(format!("{mode:<8}"), Style::new().fg(if mode == "AUTO" { DIM } else { WARM })),
-                        Span::styled(format!("{:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
-                        Span::styled(format!("   tgt {:.0}", fan.target), Style::new().fg(DIM)),
+                        Span::styled("  ", Style::new()),
+                        Span::styled(format!("{bar:<10}"), Style::new().fg(color)),
+                        Span::styled(format!("{:>5.0}  ", ratio * 100.0), Style::new().fg(DIM)),
+                        Span::styled(
+                            format!("{mode:<6}"),
+                            Style::new().fg(if mode == "AUTO" { DIM } else { WARM }),
+                        ),
+                        Span::styled(format!("  {:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
                     ])),
-                    Rect::new(chunks[1].x, row, chunks[1].width, 1),
+                    Rect::new(rv[1].x, row, rv[1].width, 1),
                 );
             }
 
             for (i, fan) in s.fans.fans.iter().enumerate() {
-                let row = chunks[3].y + i as u16;
-                if row >= chunks[3].bottom() {
+                let row = rv[3].y + i as u16;
+                if row >= rv[3].bottom() {
                     break;
                 }
                 let hist = s.fans.rpm_hist.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                let avg = if hist.is_empty() {
-                    fan.actual
-                } else {
-                    hist.iter().sum::<f32>() / hist.len() as f32
-                };
+                let avg = if hist.is_empty() { fan.actual } else { hist.iter().sum::<f32>() / hist.len() as f32 };
                 let peak = hist.iter().copied().fold(fan.actual, f32::max);
                 let floor = hist.iter().copied().fold(fan.actual, f32::min);
-                let name: String = fan.name.chars().take(12).collect();
+                let name: String = fan.name.chars().take(9).collect();
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{name:<12}"), Style::new().fg(DIM)),
-                        Span::styled(format!("now {:>5.0}", fan.actual), Style::new().fg(BRIGHT)),
-                        Span::styled(format!("   avg {:>5.0}", avg), Style::new().fg(DIM)),
+                        Span::styled(format!("{name:<9} "), Style::new().fg(DIM)),
+                        Span::styled(format!("avg {:>5.0}", avg), Style::new().fg(DIM)),
                         Span::styled(
-                            format!("   peak {:>5.0}", peak),
+                            format!("  peak {:>5.0}", peak),
                             Style::new().fg(usage_color(peak / fan.max.max(1.0) * 100.0)),
                         ),
-                        Span::styled(format!("   floor {:>5.0}", floor), Style::new().fg(DIM)),
-                        Span::styled(format!("   window {}", hist.len()), Style::new().fg(DIM)),
+                        Span::styled(format!("  min {:>5.0}", floor), Style::new().fg(DIM)),
                     ])),
-                    Rect::new(chunks[3].x, row, chunks[3].width, 1),
+                    Rect::new(rv[3].x, row, rv[3].width, 1),
                 );
             }
 
-            // What the fans are reacting to.
-            if let Some(t) = s.fans.temps.as_ref() {
-                let (hot_name, hot_val) = t.hottest.clone().unwrap_or((String::from("—"), 0.0));
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("Thermals  ", Style::new().fg(DIM)),
-                        Span::styled(format!("avg {:.0} °C", t.avg), Style::new().fg(temp_color(t.avg))),
-                        Span::styled(
-                            format!("   hottest {hot_name} {hot_val:.0} °C"),
-                            Style::new().fg(temp_color(hot_val)),
-                        ),
-                        Span::styled(
-                            format!("   {} sensors", t.sensor_count()),
-                            Style::new().fg(DIM),
-                        ),
-                    ])),
-                    chunks[5],
-                );
-            }
-
-            draw_fan_chart(f, chunks[7], &s.fans.fans, &s.fans.rpm_hist);
+            draw_fan_chart(f, rv[5], &s.fans.fans, &s.fans.rpm_hist);
         }
         _ => {
             let n = s.processes.view_len();
@@ -807,4 +781,5 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     // Focus is drawn as an accent border by the widgets themselves,
     // so the panel title stays readable.
 }
+
 
