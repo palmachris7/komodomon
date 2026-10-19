@@ -258,6 +258,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
                     format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
+                // Braille history of the fan total, like every other card.
+                let n = s.fans.rpm_hist.iter().map(Vec::len).min().unwrap_or(0);
+                let data: Vec<f32> =
+                    (0..n).map(|i| s.fans.rpm_hist.iter().map(|h| h[i]).sum()).collect();
+                let max: f32 = s.fans.fans.iter().map(|x| x.max).sum::<f32>().max(1.0);
+                components::mini_history(f, bottom[2], &data, max, HistoryKind::Usage);
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
