@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Widget};
 use std::sync::OnceLock;
 
 use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE, GradientPalette};
-use crate::theme::{cpu_palette, memory_palette, power_palette, temp_palette, usage_color};
+use crate::theme::{cpu_palette, power_palette, temp_palette, usage_color};
 use crate::widgets::{BrailleChart, ChartMode, GradientGauge};
 
 pub fn panel(title: &str) -> Block<'_> {
@@ -45,7 +45,6 @@ pub enum GaugeKind {
 #[derive(Clone, Copy)]
 pub enum HistoryKind {
     Usage,   // 0-100 filled area, green->red
-    Memory,  // cyan->purple filled area
     Power,   // centered wave
     Temp,    // blue->red filled area
 }
@@ -54,10 +53,6 @@ pub fn history(area: Rect, buf: &mut Buffer, data: &[f32], max: f32, kind: Histo
     match kind {
         HistoryKind::Usage => {
             let pal = cpu_palette();
-            BrailleChart::new(data, ChartMode::FilledArea).max(max).palette(&pal).render(area, buf);
-        }
-        HistoryKind::Memory => {
-            let pal = memory_palette();
             BrailleChart::new(data, ChartMode::FilledArea).max(max).palette(&pal).render(area, buf);
         }
         HistoryKind::Power => {

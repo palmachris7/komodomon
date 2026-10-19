@@ -166,14 +166,6 @@ pub fn power_palette() -> GradientPalette {
     ])
 }
 
-/// Cyan -> Purple
-pub fn memory_palette() -> GradientPalette {
-    GradientPalette::new(vec![
-        (0.0, Hsl::new(190.0, 0.80, 0.50)),
-        (1.0, Hsl::new(280.0, 0.70, 0.55)),
-    ])
-}
-
 /// Blue -> Orange (for temperature)
 pub fn temp_palette() -> GradientPalette {
     GradientPalette::new(vec![

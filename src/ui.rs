@@ -229,7 +229,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
                     format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
             }
-            components::mini_history(f, top[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Memory);
+            components::mini_history(f, top[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
 
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
@@ -314,7 +314,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Memory, s.focus == 7);
+                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Usage, s.focus == 7);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -480,7 +480,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             );
             let buf = f.buffer_mut();
             let max = h.net_rx.to_vec().iter().chain(h.net_tx.to_vec().iter()).cloned().fold(1.0f32, f32::max);
-            components::history(v[1], buf, &h.net_rx.to_vec(), max, HistoryKind::Memory);
+            components::history(v[1], buf, &h.net_rx.to_vec(), max, HistoryKind::Usage);
             let ifaces = &h.net_ifaces;
             let mut lines: Vec<Line> = Vec::new();
             for (name, rx, tx) in ifaces.iter().take(v[2].height as usize) {
@@ -557,7 +557,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 }
                 let rows = Layout::vertical([Constraint::Length(9), Constraint::Min(4)]).split(inner);
                 f.render_widget(Paragraph::new(lines), rows[0]);
-                components::history(rows[1], f.buffer_mut(), &h.ram_pct.to_vec(), 100.0, HistoryKind::Memory);
+                components::history(rows[1], f.buffer_mut(), &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
             }
         }
         "POWER" => {
