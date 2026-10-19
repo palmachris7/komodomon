@@ -611,7 +611,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                         .as_ref()
                         .map(|(k, v)| format!("{k} {v:.1}°C"))
                         .unwrap_or_else(|| "—".into());
-                    format!("{} sensors  avg {:.1}°C  hot {hs}", t.sensor_count(), t.avg)
+                    format!("SMC  {} sensors  avg {:.1}°C  hot {hs}", t.sensor_count(), t.avg)
                 }
                 None => "SMC unavailable".into(),
             };
