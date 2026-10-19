@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
@@ -258,12 +258,25 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
                     format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
-                // Braille history of the fan total, like every other card.
-                let n = s.fans.rpm_hist.iter().map(Vec::len).min().unwrap_or(0);
-                let data: Vec<f32> =
-                    (0..n).map(|i| s.fans.rpm_hist.iter().map(|h| h[i]).sum()).collect();
-                let max: f32 = s.fans.fans.iter().map(|x| x.max).sum::<f32>().max(1.0);
-                components::mini_history(f, bottom[2], &data, max, HistoryKind::Usage);
+                // One braille sparkline per fan, own color from its load.
+                let chart = {
+                    let inner = components::panel("").inner(bottom[2]);
+                    Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2))
+                };
+                let rows =
+                    Layout::vertical(vec![Constraint::Length(1); s.fans.rpm_hist.len()]).split(chart);
+                for (i, hist) in s.fans.rpm_hist.iter().enumerate() {
+                    if i >= rows.len() {
+                        break;
+                    }
+                    let max = s.fans.fans[i].max.max(1.0);
+                    let last = hist.last().copied().unwrap_or(0.0);
+                    let color = usage_color((last / max * 100.0).clamp(0.0, 100.0));
+                    crate::widgets::BrailleChart::new(hist, crate::widgets::ChartMode::Sparkline)
+                        .max(max)
+                        .color(color)
+                        .render(rows[i], f.buffer_mut());
+                }
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
