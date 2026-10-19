@@ -642,6 +642,8 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 Constraint::Length(1), // spacer
                 Constraint::Length(n), // per-fan summary
                 Constraint::Length(1), // spacer
+                Constraint::Length(1), // thermal context
+                Constraint::Length(1), // spacer
                 Constraint::Min(3),    // chart
             ])
             .split(inner);
@@ -713,7 +715,27 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 );
             }
 
-            draw_fan_chart(f, chunks[5], &s.fans.fans, &s.fans.rpm_hist);
+            // What the fans are reacting to.
+            if let Some(t) = s.fans.temps.as_ref() {
+                let (hot_name, hot_val) = t.hottest.clone().unwrap_or((String::from("—"), 0.0));
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("Thermals  ", Style::new().fg(DIM)),
+                        Span::styled(format!("avg {:.0} °C", t.avg), Style::new().fg(temp_color(t.avg))),
+                        Span::styled(
+                            format!("   hottest {hot_name} {hot_val:.0} °C"),
+                            Style::new().fg(temp_color(hot_val)),
+                        ),
+                        Span::styled(
+                            format!("   {} sensors", t.sensor_count()),
+                            Style::new().fg(DIM),
+                        ),
+                    ])),
+                    chunks[5],
+                );
+            }
+
+            draw_fan_chart(f, chunks[7], &s.fans.fans, &s.fans.rpm_hist);
         }
         _ => {
             let n = s.processes.view_len();
