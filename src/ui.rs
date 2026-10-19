@@ -81,6 +81,11 @@ fn center(r: ratatui::layout::Rect) -> (f32, f32) {
     )
 }
 
+/// First visible row of a list of `visible` rows that keeps `selected` on screen.
+fn scroll_offset(selected: usize, visible: usize) -> usize {
+    selected.saturating_sub(visible.saturating_sub(1))
+}
+
 /// Spatial arrow navigation over the 8 cells. The grid is not uniform
 /// (CPU spans two columns, network/disk stack under Power), so pick the
 /// nearest cell in the asked direction, weighting sideways drift heavily.
@@ -138,6 +143,16 @@ pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
 mod layout_tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn scroll_keeps_selection_on_screen() {
+        assert_eq!(scroll_offset(0, 10), 0);
+        assert_eq!(scroll_offset(9, 10), 0);
+        assert_eq!(scroll_offset(10, 10), 1);
+        assert_eq!(scroll_offset(25, 10), 16);
+        // Degenerate: no room for rows.
+        assert_eq!(scroll_offset(5, 0), 5);
+    }
 
     #[test]
     fn overview_boxes_stay_inside_the_area() {
@@ -720,14 +735,18 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             }
             let rows_p = Layout::vertical(vec![Constraint::Length(1); view.len().min(inner.height as usize)]).split(inner);
+            // Keep the selection on screen: scroll the window instead of
+            // letting it walk off the bottom of a long list.
+            let visible = rows_p.len().saturating_sub(1);
+            let offset = scroll_offset(s.processes.selected, visible);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(format!("{:<7} {:<28} {:>6} {:>9}", "PID", "Name", "CPU%", "MEM"), Style::new().fg(DIM)),
                 ])),
                 rows_p[0],
             );
-            for (i, p) in view.iter().enumerate() {
-                let row = i + 1;
+            for (i, p) in view.iter().enumerate().skip(offset) {
+                let row = i - offset + 1;
                 if row >= rows_p.len() {
                     break;
                 }
