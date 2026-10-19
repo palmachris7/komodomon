@@ -55,6 +55,7 @@ pub struct BrailleChart<'a> {
     palette: Option<&'a GradientPalette>,
     base_color: Option<Color>,
     mode: ChartMode,
+    series2: Option<(&'a [f32], Color)>,
 }
 
 impl<'a> BrailleChart<'a> {
@@ -65,7 +66,15 @@ impl<'a> BrailleChart<'a> {
             palette: None,
             base_color: None,
             mode,
+            series2: None,
         }
+    }
+
+    /// Overlay a second line on the same canvas (Sparkline mode). Shares
+    /// `max` so both series are directly comparable in height.
+    pub fn series(mut self, data: &'a [f32], color: Color) -> Self {
+        self.series2 = Some((data, color));
+        self
     }
 
     pub fn max(mut self, max: f32) -> Self {
@@ -266,36 +275,40 @@ fn render_centered_wave(chart: BrailleChart<'_>, area: Rect, buf: &mut Buffer) {
     canvas.render(area, buf);
 }
 
-fn render_sparkline(chart: BrailleChart<'_>, area: Rect, buf: &mut Buffer) {
+/// Draw one sparkline series into an existing canvas, coloring only the
+/// cells it touches so several series can share the canvas.
+fn draw_sparkline_series(
+    canvas: &mut BrailleCanvas,
+    data: &[f32],
+    max: f32,
+    color: Color,
+    area: Rect,
+) {
     let cw = area.width as usize;
-    let ch = area.height as usize;
-    let total_dots_y = ch * 4;
+    let total_dots_y = area.height as usize * 4;
     if total_dots_y == 0 {
         return;
     }
     let last_dot_y = total_dots_y - 1;
 
-    let Some((cell_offset, pair_start, cells_to_show)) = pair_window(chart.data.len(), cw) else {
+    let Some((cell_offset, pair_start, cells_to_show)) = pair_window(data.len(), cw) else {
         return;
     };
 
-    let mut canvas = BrailleCanvas::new(area.width, area.height);
-
     let dy_for = |v: f32| -> usize {
-        let ratio = (safe(v) / chart.max).clamp(0.0, 1.0);
+        let ratio = (safe(v) / max).clamp(0.0, 1.0);
         last_dot_y - (ratio * last_dot_y as f32).round() as usize
     };
 
     for i in 0..cells_to_show {
         let cell_x = cell_offset + i;
-        let dy_left = dy_for(chart.data[pair_start + i]);
-        let dy_right = dy_for(chart.data[pair_start + i + 1]);
+        let dy_left = dy_for(data[pair_start + i]);
+        let dy_right = dy_for(data[pair_start + i + 1]);
         // Left sub-column: just the older sample's dot. Right
         // sub-column: vertical bridge from older to newer y so the
-        // line stays continuous across the cell. Adjacent cells share
-        // a sample at the seam (cell K's right == cell K+1's left)
-        // so no inter-cell bridging is needed.
+        // line stays continuous across the cell.
         canvas.set_dot(cell_x * 2, dy_left);
+        canvas.set_fg(cell_x, dy_left / 4, color);
         let (lo, hi) = if dy_left < dy_right {
             (dy_left, dy_right)
         } else {
@@ -303,12 +316,23 @@ fn render_sparkline(chart: BrailleChart<'_>, area: Rect, buf: &mut Buffer) {
         };
         for y in lo..=hi {
             canvas.set_dot(cell_x * 2 + 1, y);
+            canvas.set_fg(cell_x, y / 4, color);
         }
     }
+}
 
-    let last_ratio = chart.data.last().copied().map(safe).unwrap_or(0.0) / chart.max;
-    let line_color = pick_color(&chart, last_ratio.clamp(0.0, 1.0) as f64);
-    canvas.paint_cells(|_cx, _cy| line_color);
+fn render_sparkline(chart: BrailleChart<'_>, area: Rect, buf: &mut Buffer) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut canvas = BrailleCanvas::new(area.width, area.height);
+
+    let first_ratio = chart.data.last().copied().map(safe).unwrap_or(0.0) / chart.max;
+    let first_color = pick_color(&chart, first_ratio.clamp(0.0, 1.0) as f64);
+    draw_sparkline_series(&mut canvas, chart.data, chart.max, first_color, area);
+    if let Some((data, color)) = chart.series2 {
+        draw_sparkline_series(&mut canvas, data, chart.max, color, area);
+    }
 
     canvas.render(area, buf);
 }

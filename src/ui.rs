@@ -258,24 +258,30 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
                     format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
-                // One braille sparkline per fan, own color from its load.
-                let chart = {
+                // One full-height chart; a line per fan, height = RPM.
+                // Shared max so the two lines are directly comparable.
+                if let Some(first) = s.fans.rpm_hist.first() {
                     let inner = components::panel("").inner(bottom[2]);
-                    Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2))
-                };
-                let rows =
-                    Layout::vertical(vec![Constraint::Length(1); s.fans.rpm_hist.len()]).split(chart);
-                for (i, hist) in s.fans.rpm_hist.iter().enumerate() {
-                    if i >= rows.len() {
-                        break;
+                    let chart =
+                        Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
+                    let max = s.fans.fans.iter().map(|x| x.max).fold(1.0, f32::max);
+                    let color_of = |hist: &[f32], fan_max: f32| {
+                        let last = hist.last().copied().unwrap_or(0.0);
+                        usage_color((last / fan_max.max(1.0) * 100.0).clamp(0.0, 100.0))
+                    };
+                    let c0 = &s.fans.fans[0];
+                    let mut c = crate::widgets::BrailleChart::new(
+                        first,
+                        crate::widgets::ChartMode::Sparkline,
+                    )
+                    .max(max)
+                    .color(color_of(first, c0.max));
+                    if let (Some(second), Some(f1)) =
+                        (s.fans.rpm_hist.get(1), s.fans.fans.get(1))
+                    {
+                        c = c.series(second, color_of(second, f1.max));
                     }
-                    let max = s.fans.fans[i].max.max(1.0);
-                    let last = hist.last().copied().unwrap_or(0.0);
-                    let color = usage_color((last / max * 100.0).clamp(0.0, 100.0));
-                    crate::widgets::BrailleChart::new(hist, crate::widgets::ChartMode::Sparkline)
-                        .max(max)
-                        .color(color)
-                        .render(rows[i], f.buffer_mut());
+                    c.render(chart, f.buffer_mut());
                 }
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
