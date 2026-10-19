@@ -1,12 +1,12 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
-use crate::theme::{ACCENT, BRIGHT, DIM, temp_color};
+use crate::theme::{ACCENT, BRIGHT, DIM, WARM, temp_color, usage_color};
 
 fn hot_fallback(a: f32, b: f32) -> f32 {
     a.max(b)
@@ -248,9 +248,16 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             if s.fans.available && !s.fans.fans.is_empty() {
                 let f0 = &s.fans.fans[0];
                 let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
+                let per_fan = s
+                    .fans
+                    .fans
+                    .iter()
+                    .map(|x| format!("{:.0}", x.actual))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 components::stat(f, bottom[2], "◌ Fans",
                     format!("{total:.0} RPM"),
-                    format!("{} {}  +{} more", f0.name, crate::fans::FanTelemetry::mode_str(f0), s.fans.fans.len().saturating_sub(1)), s.focus == 5);
+                    format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
             } else {
                 components::stat(f, bottom[2], "◌ Fans",
                     "—".to_string(),
@@ -599,25 +606,44 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
-            let rows_fan = Layout::vertical(vec![Constraint::Length(3); s.fans.fans.len()])
-                .split(inner);
+
+            // Table: name · RPM · load bar · % · mode · range.
+            let header = format!(
+                "{:<12}{:>7}   {:<14}  {:>4}  {:<8}{}",
+                "Fan", "RPM", "Load", "%", "Mode", "Range"
+            );
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(header, Style::new().fg(DIM)))),
+                Rect::new(inner.x, inner.y, inner.width, 1),
+            );
+
+            let body = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
+            let rows_fan = Layout::vertical(vec![Constraint::Length(1); s.fans.fans.len()]).split(body);
+            let bar_w = 14usize;
             for (i, fan) in s.fans.fans.iter().enumerate() {
                 if i >= rows_fan.len() {
                     break;
                 }
                 let mode = crate::fans::FanTelemetry::mode_str(fan);
-                let sub = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows_fan[i]);
+                let full = fan.max.max(1.0);
+                let ratio = (fan.actual / full).clamp(0.0, 1.0);
+                let color = usage_color(ratio * 100.0);
+                let filled = (ratio * bar_w as f32).round() as usize;
+                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+                let name: String = fan.name.chars().take(12).collect();
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{}  {:.0} RPM", fan.name, fan.actual), Style::new().fg(BRIGHT).bold()),
-                        Span::styled(format!("   target {:.0}   {:.0}–{:.0}   [{mode}]", fan.target, fan.min, fan.max), Style::new().fg(DIM)),
+                        Span::styled(format!("{name:<12}"), Style::new().fg(BRIGHT).bold()),
+                        Span::styled(format!("{:>7.0}", fan.actual), Style::new().fg(color).bold()),
+                        Span::styled("   ", Style::new()),
+                        Span::styled(format!("{bar:<14}"), Style::new().fg(color)),
+                        Span::styled(format!("  {:>4.0}  ", ratio * 100.0), Style::new().fg(DIM)),
+                        Span::styled(format!("{mode:<8}"), Style::new().fg(if mode == "AUTO" { DIM } else { WARM })),
+                        Span::styled(format!("{:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
+                        Span::styled(format!("   tgt {:.0}", fan.target), Style::new().fg(DIM)),
                     ])),
-                    sub[0],
+                    rows_fan[i],
                 );
-                let span = (fan.max - fan.min).max(1.0);
-                let ratio = (fan.actual - fan.min) / span;
-                let label = format!("{:.0} RPM", fan.actual);
-                components::gauge(sub[1], f.buffer_mut(), ratio, label, GaugeKind::Power);
             }
         }
         _ => {
