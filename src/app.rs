@@ -24,7 +24,7 @@ fn content_rect(size: ratatui::layout::Size) -> Rect {
 pub struct AppState {
     pub running: bool,
     pub tab: usize,
-    /// Focused overview cell (0..9 in reading order). Stays put when
+    /// Focused overview cell (0..8 in reading order). Stays put when
     /// returning from a detail view.
     pub focus: usize,
     pub interval_ms: u64,
@@ -144,7 +144,7 @@ impl AppState {
                         }
                         KeyCode::Enter => {
                             if self.tab == 0 {
-                                self.tab = crate::ui::FOCUS_TABS[self.focus.min(8)];
+                                self.tab = crate::ui::FOCUS_TABS[self.focus.min(7)];
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.sort_mem = !self.processes.sort_mem;
                             }

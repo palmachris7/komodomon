@@ -14,15 +14,16 @@ fn hot_fallback(a: f32, b: f32) -> f32 {
 
 /// Overview grid regions, shared by drawing and hit-testing.
 pub struct OverviewLayout {
-    pub cards: [ratatui::layout::Rect; 6],
+    /// CPU, GPU, Ram, Thermals, Power.
+    pub cards: [ratatui::layout::Rect; 5],
     pub processes: ratatui::layout::Rect,
     pub network: ratatui::layout::Rect,
     pub disk: ratatui::layout::Rect,
 }
 
 /// Overview focus order (reading order) -> detail tab index.
-/// 0..6 are the stat cards; 6/7/8 are processes / network / disk.
-pub const FOCUS_TABS: [usize; 9] = [1, 2, 3, 7, 4, 8, 9, 5, 6];
+/// 0..5 are the stat cards; 5/6/7 are processes / network / disk.
+pub const FOCUS_TABS: [usize; 8] = [1, 2, 3, 7, 4, 9, 5, 6];
 
 pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
     let card_height = if area.height >= 22 {
@@ -36,12 +37,9 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
         Constraint::Min(0),
     ])
     .split(area);
-    let top = Layout::horizontal([
-        Constraint::Percentage(33),
-        Constraint::Percentage(34),
-        Constraint::Percentage(33),
-    ])
-    .split(rows[0]);
+    // CPU is the headline metric, so it takes two thirds of the top row.
+    let top = Layout::horizontal([Constraint::Percentage(67), Constraint::Percentage(33)])
+        .split(rows[0]);
     let bottom = Layout::horizontal([
         Constraint::Percentage(33),
         Constraint::Percentage(34),
@@ -62,20 +60,20 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
         disk = chart_rows[1];
     }
     OverviewLayout {
-        cards: [top[0], top[1], top[2], bottom[0], bottom[1], bottom[2]],
+        cards: [top[0], top[1], bottom[0], bottom[1], bottom[2]],
         processes,
         network,
         disk,
     }
 }
 
-/// Focused overview cell for a keyboard position (0..=8).
+/// Focused overview cell for a keyboard position (0..=7).
 pub fn focus_rect(focus: usize, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
     let l = overview_layout(area);
     match focus {
-        0..=5 => l.cards[focus],
-        6 => l.processes,
-        7 => l.network,
+        0..=4 => l.cards[focus],
+        5 => l.processes,
+        6 => l.network,
         _ => l.disk,
     }
 }
@@ -87,14 +85,15 @@ fn center(r: ratatui::layout::Rect) -> (f32, f32) {
     )
 }
 
-/// Spatial arrow navigation over the 9 cells. The grid is not uniform
-/// (network/disk stack under Fans), so pick the nearest cell in the asked
-/// direction, weighting sideways drift heavily. Returns `focus` if none.
+/// Spatial arrow navigation over the 8 cells. The grid is not uniform
+/// (CPU spans two columns, network/disk stack under Power), so pick the
+/// nearest cell in the asked direction, weighting sideways drift heavily.
+/// Returns `focus` if none.
 pub fn neighbor(focus: usize, dx: i32, dy: i32, area: ratatui::layout::Rect) -> usize {
     let from = center(focus_rect(focus, area));
     let mut best = focus;
     let mut best_cost = f32::MAX;
-    for i in 0..9 {
+    for i in 0..8 {
         if i == focus {
             continue;
         }
@@ -112,7 +111,7 @@ pub fn neighbor(focus: usize, dx: i32, dy: i32, area: ratatui::layout::Rect) -> 
         } else {
             (vy.abs(), vx.abs())
         };
-        let cost = along + across * 3.0;
+        let cost = along + across * 6.0;
         if cost < best_cost {
             best_cost = cost;
             best = i;
@@ -129,11 +128,11 @@ pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
         return Some(i);
     }
     if hit(&l.processes) {
-        Some(6)
+        Some(5)
     } else if hit(&l.network) {
-        Some(7)
+        Some(6)
     } else if hit(&l.disk) {
-        Some(8)
+        Some(7)
     } else {
         None
     }
@@ -157,16 +156,18 @@ mod layout_tests {
     #[test]
     fn neighbor_follows_the_stacked_right_column() {
         let area = Rect::new(0, 0, 100, 30);
-        assert_eq!(neighbor(5, 0, 1, area), 7); // Fans -> Network
-        assert_eq!(neighbor(7, 0, 1, area), 8); // Network -> Disk
-        assert_eq!(neighbor(7, 0, -1, area), 5); // Network -> Fans
-        assert_eq!(neighbor(3, 0, 1, area), 6); // Temp -> Processes
+        assert_eq!(neighbor(0, 1, 0, area), 1); // CPU -> GPU
+        assert_eq!(neighbor(3, 0, -1, area), 0); // Thermals -> CPU
+        assert_eq!(neighbor(3, 0, 1, area), 5); // Thermals -> Processes
+        assert_eq!(neighbor(6, 0, 1, area), 7); // Network -> Disk
+        assert_eq!(neighbor(7, 0, -1, area), 6); // Disk -> Network
+        assert_eq!(neighbor(6, 0, -1, area), 4); // Network -> Power
     }
 
     #[test]
     fn focus_at_matches_every_cell() {
         let area = Rect::new(0, 0, 100, 30);
-        for focus in 0..9 {
+        for focus in 0..8 {
             let r = focus_rect(focus, area);
             if r.width > 0 && r.height > 0 {
                 assert_eq!(focus_at(r.x, r.y, area), Some(focus));
@@ -228,70 +229,60 @@ pub fn draw(f: &mut Frame, s: &AppState) {
 
             let lay = overview_layout(area);
             let cards = lay.cards;
-            let top = [cards[0], cards[1], cards[2]];
-            let bottom = [cards[3], cards[4], cards[5]];
 
             let cpu_pct = m.cpu_usage_pct * 100.0;
-            components::stat(f, top[0], "◉ CPU",
+            components::stat(f, cards[0], "◉ CPU",
                 format!("{cpu_pct:.0}%"),
                 format!("load {:.2}   {:.1} W", sysinfo::System::load_average().one, m.cpu_power), s.focus == 0);
-            components::mini_history(f, top[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
+            components::mini_history(f, cards[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
             let gpu_pct = m.gpu_usage.1 * 100.0;
-            components::stat(f, top[1], "◈ GPU",
+            components::stat(f, cards[1], "◈ GPU",
                 format!("{gpu_pct:.0}%"),
                 format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 1);
-            components::mini_history(f, top[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
+            components::mini_history(f, cards[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
 
             match &s.collector.latest_mem {
-                Some(a) => components::stat(f, top[2], "▣ Ram",
+                Some(a) => components::stat(f, cards[2], "▣ Ram",
                     format!("{:.0}%  {:.1}/{:.1} GB", a.used_pct(), a.used as f64 / 1e9, a.total as f64 / 1e9),
                     format!("App {:.1} · Wired {:.1} · Comp {:.1}", a.app as f64 / 1e9, a.wired as f64 / 1e9, a.compressed as f64 / 1e9), s.focus == 2),
-                None => components::stat(f, top[2], "▣ Ram",
+                None => components::stat(f, cards[2], "▣ Ram",
                     format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / 1e9, m.memory.ram_total as f64 / 1e9),
                     format!("swap {:.1} GB", m.memory.swap_usage as f64 / 1e9), s.focus == 2),
             }
-            components::mini_history(f, top[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
+            components::mini_history(f, cards[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
 
+            // Fans are a temperature response, not a KPI of their own: at idle
+            // they read 0 rpm and the card said nothing. Fold them in here and
+            // show the RPM only while they actually spin.
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
             let hot = ct.max(gt);
-            components::stat(f, bottom[0], "° Temp",
+            let fan_rpm: f32 = if s.fans.available {
+                s.fans.fans.iter().map(|x| x.actual).sum()
+            } else {
+                0.0
+            };
+            let fan_note = if !s.fans.available || s.fans.fans.is_empty() {
+                String::new()
+            } else if fan_rpm < 1.0 {
+                "   passive".to_string()
+            } else {
+                format!("   {fan_rpm:.0} RPM")
+            };
+            components::stat(f, cards[3], "◌ Thermals",
                 format!("{ct:.0} °C"),
-                format!("GPU {gt:.0} °C   peak {hot:.0} °C"), s.focus == 3);
-            components::mini_history(f, bottom[0], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
+                format!("GPU {gt:.0} · peak {hot:.0} °C{fan_note}"), s.focus == 3);
+            components::mini_history(f, cards[3], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
-            components::stat(f, bottom[1], "⚡ Power",
+            components::stat(f, cards[4], "⚡ Power",
                 format!("{:.1} W", m.all_power),
                 format!("CPU {:.1}   GPU {:.1}   ANE {:.1}", m.cpu_power, m.gpu_power, m.ane_power), s.focus == 4);
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
-            components::mini_history(f, bottom[1], &h.total_power.to_vec(), power_max, HistoryKind::Power);
-
-            if s.fans.available && !s.fans.fans.is_empty() {
-                let f0 = &s.fans.fans[0];
-                let total: f32 = s.fans.fans.iter().map(|x| x.actual).sum();
-                let per_fan = s
-                    .fans
-                    .fans
-                    .iter()
-                    .map(|x| format!("{:.0}", x.actual))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                components::stat(f, bottom[2], "◌ Fans",
-                    format!("{total:.0} RPM"),
-                    format!("{per_fan}  {}", crate::fans::FanTelemetry::mode_str(f0)), s.focus == 5);
-                let inner = components::panel("").inner(bottom[2]);
-                let chart =
-                    Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
-                draw_fan_chart(f, chart, &s.fans.fans, &s.fans.rpm_hist);
-            } else {
-                components::stat(f, bottom[2], "◌ Fans",
-                    "—".to_string(),
-                    "fanless Mac".to_string(), s.focus == 5);
-            }
+            components::mini_history(f, cards[4], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
             if lay.processes.height >= 4 {
-                let process_panel = components::panel_focused("▤ Processes · top CPU", s.focus == 6);
+                let process_panel = components::panel_focused("▤ Processes · top CPU", s.focus == 5);
                 let process_inner = process_panel.inner(lay.processes);
                 f.render_widget(process_panel, lay.processes);
                 let name_width = process_inner.width.saturating_sub(13) as usize;
@@ -315,7 +306,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Usage, s.focus == 7);
+                components::overview_chart(f, lay.network, "Network", format!("↓ {}    ↑ {}", rate(rx), rate(tx)), &traffic, traffic_max, HistoryKind::Usage, s.focus == 6);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -323,7 +314,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let write_history = h.disk_write.to_vec();
                 let disk_io: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(read, write)| read + write).collect();
                 let disk_max = disk_io.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.disk, "Disk I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power, s.focus == 8);
+                components::overview_chart(f, lay.disk, "Disk I/O", format!("R {}    W {}", rate(disk_read as f32), rate(disk_write as f32)), &disk_io, disk_max, HistoryKind::Power, s.focus == 7);
             }
         }
         "CPU" => {
@@ -816,3 +807,4 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     // Focus is drawn as an accent border by the widgets themselves,
     // so the panel title stays readable.
 }
+
