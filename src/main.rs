@@ -67,7 +67,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
         match t.set_all_auto() {
-            Ok(n) => println!("{n} fans restored to automatic control"),
+            Ok(msg) => println!("{msg}"),
             Err(e) => {
                 eprintln!("komodomon --fan-auto failed: {e}");
                 std::process::exit(1);

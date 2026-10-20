@@ -219,6 +219,14 @@ Guards, in `src/fan.rs`:
   bad read can never stop an impeller.
 - `set_target` writes the mode first, then the target, so the hardware never takes
   a new RPM while still in auto.
+- **Read-back, never trust the write.** After every write the fan is re-read and the
+  result line reports what the hardware did: `Left Fan → 2400 RPM (manual)`, or
+  `Left Fan did not stick — reads 2317 RPM AUTO` when the system reclaimed the fan.
+  The setpoint is judged with macfan's 25 RPM tolerance; `Ac` is never used to judge,
+  because the impeller ramps far slower than one poll.
+- No `Ftst` unlock. That key is Intel-era and does not exist on Apple Silicon
+  (`sources/mactop/internal/app/ioreport.m:2589`), so the M3/M4 unlock dance in
+  macfan is dead code here.
 - Quitting restores every fan to automatic if anything was written
   (`fan_dirty`). The machine is never left pinned.
 

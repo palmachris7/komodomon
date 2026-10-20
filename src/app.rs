@@ -162,9 +162,9 @@ impl AppState {
                         }
                         KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
                             self.fan_msg = match self.fans.set_all_auto() {
-                                Ok(n) => {
+                                Ok(msg) => {
                                     self.fan_dirty = true;
-                                    format!("{n} fans back to auto")
+                                    msg
                                 }
                                 Err(e) => format!("fan write failed: {e}"),
                             };
@@ -266,9 +266,9 @@ impl AppState {
     fn fan_step(&mut self, rpm: f32) {
         let index = self.fan_sel;
         self.fan_msg = match self.fans.set_target(index, rpm) {
-            Ok(applied) => {
+            Ok(msg) => {
                 self.fan_dirty = true;
-                format!("fan {} locked at {applied:.0} RPM", index + 1)
+                msg
             }
             Err(e) => format!("fan write failed: {e}"),
         };

@@ -168,7 +168,6 @@ pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
     }
 }
 
-#[allow(dead_code)]
 pub fn tg_key(fan: &Fan) -> String {
     key(fan.index, "Tg")
 }
