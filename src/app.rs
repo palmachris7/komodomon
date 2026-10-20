@@ -32,6 +32,14 @@ pub struct AppState {
     pub fans: FanTelemetry,
     pub processes: ProcessState,
     proc_tick: u64,
+    /// Fan selected in the Thermals view for manual control.
+    pub fan_sel: usize,
+    /// Last fan-control outcome, shown under the fan table.
+    pub fan_msg: String,
+    /// True once a manual fan write happened, so quitting restores auto.
+    fan_dirty: bool,
+    /// Set by `Q`: keep the manual targets after exit instead of restoring auto.
+    fan_keep: bool,
     pub chip_name: String,
     pub ecpu_cores: u8,
     pub pcpu_cores: u8,
@@ -51,6 +59,10 @@ impl AppState {
             fans: FanTelemetry::new(),
             processes: ProcessState::new(),
             proc_tick: 0,
+            fan_sel: 0,
+            fan_msg: String::new(),
+            fan_dirty: false,
+            fan_keep: false,
             chip_name: String::new(),
             ecpu_cores: 0,
             pcpu_cores: 0,
@@ -128,6 +140,35 @@ impl AppState {
                                 self.focus = crate::ui::neighbor(self.focus, -1, 0, content_rect(size));
                             }
                         }
+                        KeyCode::Char(c @ ('[' | ']')) if TABS[self.tab] == "THERMALS" => {
+                            let step = if c == ']' { 100.0 } else { -100.0 };
+                            let Some(fan) = self.fans.fans.get(self.fan_sel) else { continue };
+                            let base = if fan.mode == crate::fan::FanMode::Manual {
+                                fan.target
+                            } else {
+                                fan.actual
+                            };
+                            self.fan_step(base + step);
+                        }
+                        KeyCode::Char('m') if TABS[self.tab] == "THERMALS" => {
+                            let Some(cur) = self.fans.fans.get(self.fan_sel).map(|f| f.actual) else {
+                                continue;
+                            };
+                            self.fan_step(cur);
+                        }
+                        KeyCode::Char('Q') if TABS[self.tab] == "THERMALS" => {
+                            self.fan_keep = true;
+                            self.fan_msg = "keeping manual fan targets on exit".into();
+                        }
+                        KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
+                            self.fan_msg = match self.fans.set_all_auto() {
+                                Ok(n) => {
+                                    self.fan_dirty = true;
+                                    format!("{n} fans back to auto")
+                                }
+                                Err(e) => format!("fan write failed: {e}"),
+                            };
+                        }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.interval_ms = (self.interval_ms + 500).min(10000);
                             self.collector
@@ -156,6 +197,11 @@ impl AppState {
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
+                            } else if TABS[self.tab] == "THERMALS" {
+                                let n = self.fans.fans.len();
+                                if n > 0 {
+                                    self.fan_sel = (self.fan_sel + n - 1) % n;
+                                }
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
@@ -165,6 +211,11 @@ impl AppState {
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
+                            } else if TABS[self.tab] == "THERMALS" {
+                                let n = self.fans.fans.len();
+                                if n > 0 {
+                                    self.fan_sel = (self.fan_sel + 1) % n;
+                                }
                             }
                         }
                         KeyCode::Char('g') => {
@@ -198,10 +249,28 @@ impl AppState {
                 if want || (TABS[self.tab] == "OVERVIEW" && self.proc_tick % 2 == 0) || self.proc_tick % 5 == 0 {
                     self.processes.refresh();
                 }
+                self.fan_sel = self.fan_sel.min(self.fans.fans.len().saturating_sub(1));
                 last = Instant::now();
             }
         }
         self.collector.stop();
+        // Never leave the machine on a manual fan target we set ourselves,
+        // unless `Q` asked for exactly that.
+        if self.fan_dirty && !self.fan_keep && self.fans.writable() {
+            let _ = self.fans.set_all_auto();
+        }
         Ok(())
+    }
+
+    /// Apply a manual target to the selected fan, clamped by `fan::set_target`.
+    fn fan_step(&mut self, rpm: f32) {
+        let index = self.fan_sel;
+        self.fan_msg = match self.fans.set_target(index, rpm) {
+            Ok(applied) => {
+                self.fan_dirty = true;
+                format!("fan {} locked at {applied:.0} RPM", index + 1)
+            }
+            Err(e) => format!("fan write failed: {e}"),
+        };
     }
 }

@@ -57,8 +57,23 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     if cli.fan_auto {
-        eprintln!("komodomon --fan-auto: SMC backend lands in Phase 4 (will require sudo)");
-        std::process::exit(1);
+        if !smc::is_root() {
+            eprintln!("komodomon --fan-auto: requires sudo (fan writes are root-only)");
+            std::process::exit(1);
+        }
+        let mut t = fans::FanTelemetry::new();
+        if !t.available {
+            eprintln!("komodomon --fan-auto: AppleSMC unavailable");
+            std::process::exit(1);
+        }
+        match t.set_all_auto() {
+            Ok(n) => println!("{n} fans restored to automatic control"),
+            Err(e) => {
+                eprintln!("komodomon --fan-auto failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
     }
 
     let soc = match macmon::SocInfo::new() {

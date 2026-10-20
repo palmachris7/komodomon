@@ -108,13 +108,37 @@ pub fn read_mode(smc: &Smc, fan: &Fan) -> FanMode {
     }
 }
 
-// ponytail: Phase 4 write path, kept read-only until the sudo/confirm backend lands.
-#[allow(dead_code)]
+// Write path: only reached from `set_target`/`set_auto`, both root-only.
 pub fn write_mode(smc: &Smc, fan: &Fan, manual: bool) -> Result<(), SmcError> {
     match &fan.md_key {
         Some(md) => smc.write(md, &[manual as u8]),
         None => set_force_bit(smc, fan.index, manual),
     }
+}
+
+/// Floor used when the firmware reports `Mn == 0`: a missing minimum is a
+/// probe artefact, not a licence to stop the impeller.
+const SAFE_FLOOR: f32 = 1000.0;
+
+pub fn clamp_target(fan: &Fan, rpm: f32) -> f32 {
+    let lo = if fan.min > 0.0 { fan.min } else { SAFE_FLOOR };
+    let hi = fan.max.max(lo);
+    rpm.clamp(lo, hi).round()
+}
+
+/// Manual target for one fan. Mode first, then the target, so the hardware
+/// never accepts a new RPM while still in auto.
+pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
+    let rpm = clamp_target(fan, rpm);
+    write_mode(smc, fan, true)?;
+    let k = tg_key(fan);
+    let bytes = encode_rpm(smc, &k, rpm)?;
+    smc.write(&k, &bytes)?;
+    Ok(rpm)
+}
+
+pub fn set_auto(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
+    write_mode(smc, fan, false)
 }
 
 fn force_bits(smc: &Smc) -> Result<u16, SmcError> {
@@ -125,7 +149,6 @@ fn force_bits(smc: &Smc) -> Result<u16, SmcError> {
     Ok(u16::from_be_bytes([v.bytes[0], v.bytes[1]]))
 }
 
-#[allow(dead_code)]
 fn set_force_bit(smc: &Smc, index: u32, on: bool) -> Result<(), SmcError> {
     let bits = force_bits(smc)?;
     let new = if on {
@@ -136,7 +159,6 @@ fn set_force_bit(smc: &Smc, index: u32, on: bool) -> Result<(), SmcError> {
     smc.write("FS! ", &new.to_be_bytes())
 }
 
-#[allow(dead_code)]
 pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
     let info = smc.key_info(crate::smc::fourcc(k)?)?;
     match fourcc_str(info.data_type).as_str() {
@@ -149,4 +171,36 @@ pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
 #[allow(dead_code)]
 pub fn tg_key(fan: &Fan) -> String {
     key(fan.index, "Tg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fan(min: f32, max: f32) -> Fan {
+        Fan {
+            index: 0,
+            name: "Left Fan".into(),
+            min,
+            max,
+            actual: 2000.0,
+            target: 2000.0,
+            mode: FanMode::Auto,
+            md_key: None,
+        }
+    }
+
+    #[test]
+    fn clamp_stays_inside_the_firmware_band() {
+        let f = fan(1300.0, 6000.0);
+        assert_eq!(clamp_target(&f, 500.0), 1300.0);
+        assert_eq!(clamp_target(&f, 9999.0), 6000.0);
+        assert_eq!(clamp_target(&f, 3000.4), 3000.0);
+    }
+
+    #[test]
+    fn clamp_never_stops_the_fan_on_a_zero_minimum() {
+        assert_eq!(clamp_target(&fan(0.0, 6000.0), 0.0), 1000.0);
+        assert_eq!(clamp_target(&fan(0.0, 800.0), 0.0), 1000.0);
+    }
 }

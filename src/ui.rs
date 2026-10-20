@@ -695,11 +695,13 @@ pub fn draw(f: &mut Frame, s: &AppState) {
 
             // Under the boxes: one row per fan, then what its window did.
             let n = fans.len() as u16;
-            let rest = Layout::vertical([Constraint::Length(n + 1), Constraint::Min(0)]).split(v[2]);
+            let rest =
+                Layout::vertical([Constraint::Length(n + 1), Constraint::Length(n), Constraint::Min(0)])
+                    .split(v[2]);
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     format!(
-                        "{:<10}{:>7}  {:<14}{:>5}  {:<7}{}",
+                        " {:<10}{:>7}  {:<14}{:>5}  {:<7}{}",
                         "Fan", "RPM", "Load", "%", "Mode", "Range"
                     ),
                     Style::new().fg(DIM),
@@ -718,8 +720,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let filled = (ratio * bar_w as f32).round() as usize;
                 let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
                 let name: String = fan.name.chars().take(10).collect();
+                let mark = if i == s.fan_sel { "▸" } else { " " };
                 f.render_widget(
                     Paragraph::new(Line::from(vec![
+                        Span::styled(mark.to_string(), Style::new().fg(ACCENT)),
                         Span::styled(format!("{name:<10}"), Style::new().fg(BRIGHT).bold()),
                         Span::styled(format!("{:>7.0}", fan.actual), Style::new().fg(color).bold()),
                         Span::styled("  ", Style::new()),
@@ -773,6 +777,33 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     Rect::new(rest[1].x, row, rest[1].width, 1),
                 );
             }
+
+            // Manual fan control. Only offered when running as root, since the
+            // SMC write path is root-only; otherwise just say so.
+            let ctl = if s.fans.writable() {
+                let fan = &fans[s.fan_sel.min(fans.len() - 1)];
+                format!(
+                    "▸ {}   {}   [ ] 100 RPM   m lock now   a all auto   Q keep",
+                    fan.name,
+                    crate::fans::FanTelemetry::mode_str(fan),
+                )
+            } else {
+                "read-only — run with sudo to change fan speed".to_string()
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(ctl, Style::new().fg(if s.fans.writable() { WARM } else { DIM })),
+                    Span::styled(
+                        if s.fan_msg.is_empty() {
+                            String::new()
+                        } else {
+                            format!("   — {}", s.fan_msg)
+                        },
+                        Style::new().fg(DIM),
+                    ),
+                ])),
+                Rect::new(rest[2].x, rest[2].y, rest[2].width, 1),
+            );
         }
         _ => {
             let n = s.processes.view_len();
@@ -830,6 +861,8 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             format!(" ↑↓←→ focus   Enter open   / processes   +/- {}ms   q quit", s.interval_ms)
         } else if TABS[s.tab] == "PROCESSES" {
             " j/k move  / filter  Enter CPU/MEM  Esc back  q quit".to_string()
+        } else if TABS[s.tab] == "THERMALS" {
+            " j/k fan   [ ] RPM   m lock   a all auto   Q keep   Esc back   q quit".to_string()
         } else {
             format!(" Esc back   1-9 views   +/- {}ms   q quit", s.interval_ms)
         },
@@ -857,6 +890,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     // Focus is drawn as an accent border by the widgets themselves,
     // so the panel title stays readable.
 }
+
 
 
 

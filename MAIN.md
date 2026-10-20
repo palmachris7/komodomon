@@ -188,20 +188,48 @@ Two temperature sources are shown deliberately and labelled: macmon die averages
 (`CPU` / `GPU`) and the full SMC `T*` scan (`SMC  N sensors  avg  hot`). They are
 different granularities, not a contradiction.
 
-### Fan control view (Phase 4 — not implemented)
+### Fan control (implemented, root-only)
 
-Fan writes are not implemented. `--fan-auto` prints the Phase 4 notice and exits 1.
-When the SMC write backend lands it becomes a separate view, never mixed with
-passive monitoring:
+Control lives inside the Thermals view, not in a separate view: the fan table sits
+under the two charts and gets a selection mark, a control line, and keys.
 
 ```text
-FANS                                             MANUAL CONTROL
-
-Left fan      3120 RPM    target 3500     MANUAL
-Right fan     3354 RPM    target 3500     MANUAL
-
-↑↓ select   ←→ adjust   m auto/manual   a all auto   Esc back
+Fan          RPM  Load              %  Mode    Range
+▸Left Fan   3120  ███████░░░░░░░   52  MANUAL  2317–7826
+ Right Fan  2400  █████░░░░░░░░░   40  SYSTEM  2317–7826
+Left Fan   avg 3050   peak 3400   min 2300   target 3120   steady
+Right Fan  avg 2400   peak 2400   min 2400   target 2400   steady
+▸ Left Fan   MANUAL   [ ] 100 RPM   m lock now   a all auto
 ```
+
+| key | action |
+| --- | --- |
+| `j` / `k` | select fan |
+| `[` / `]` | target −/+ 100 RPM on the selected fan |
+| `m` | lock the selected fan at its current RPM |
+| `a` | every fan back to automatic |
+| `Q` | keep the manual targets after quitting (default: restore auto) |
+
+Guards, in `src/fan.rs`:
+
+- Writes are refused unless root. Without root the view says
+  `read-only — run with sudo to change fan speed` and the keys do nothing useful.
+- `clamp_target` keeps every target inside the firmware band `F0Mn..F0Mx`. A `Mn`
+  that reads as `0` is treated as a probe artefact and floored at 1000 RPM, so a
+  bad read can never stop an impeller.
+- `set_target` writes the mode first, then the target, so the hardware never takes
+  a new RPM while still in auto.
+- Quitting restores every fan to automatic if anything was written
+  (`fan_dirty`). The machine is never left pinned.
+
+CLI: `--fan-auto` is the recovery path and needs root:
+
+```sh
+komodomon --fan-status        # read-only JSON, no sudo
+sudo komodomon --fan-auto     # every fan back to automatic
+```
+
+Headless `--fan-set` stays out of v1: it cannot honour restore-on-exit.
 
 The dangerous state must be obvious in text, not only color.
 
@@ -226,7 +254,7 @@ komodomon/
 │   ├── metrics.rs           # macmon worker thread + history buffers
 │   ├── smc.rs               # AppleSMC key iteration/read (read-only)
 │   ├── fans.rs              # FanTelemetry: fans + SMC temps + RPM history
-│   ├── fan.rs               # Fan model, modes, limits (Phase 4 write path stubbed)
+│   ├── fan.rs               # Fan model, modes, limits, root-only write path
 │   ├── temps.rs             # SMC `T*` sensor scan: count, avg, hottest
 │   ├── apple_mem.rs         # Activity Monitor-style memory math
 │   ├── processes.rs         # process list, sort, filter, selection

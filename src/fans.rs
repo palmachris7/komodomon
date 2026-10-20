@@ -1,7 +1,7 @@
-// Phase 3: read-only fan + temp telemetry. Logic from macfan
-// fan.rs/temps.rs/smc.rs; writes stay disabled until Phase 4.
+// Read-only fan + temp telemetry, plus the root-only write path.
+// Logic from macfan fan.rs/temps.rs/smc.rs.
 use crate::fan::{self, Fan};
-use crate::smc::Smc;
+use crate::smc::{Smc, SmcError};
 use crate::temps::Temps;
 
 pub struct FanTelemetry {
@@ -50,5 +50,27 @@ impl FanTelemetry {
             fan::FanMode::System => "SYSTEM",
             fan::FanMode::Auto => "AUTO",
         }
+    }
+
+    /// Fan writes need root; the SMC read path does not.
+    pub fn writable(&self) -> bool {
+        self.smc.is_some() && crate::smc::is_root()
+    }
+
+    pub fn set_target(&mut self, index: usize, rpm: f32) -> Result<f32, SmcError> {
+        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
+        let fan = self.fans.get(index).ok_or(SmcError::BadData)?;
+        let applied = fan::set_target(smc, fan, rpm)?;
+        fan::refresh(smc, &mut self.fans[index]);
+        Ok(applied)
+    }
+
+    pub fn set_all_auto(&mut self) -> Result<usize, SmcError> {
+        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
+        for f in &mut self.fans {
+            fan::set_auto(smc, f)?;
+            fan::refresh(smc, f);
+        }
+        Ok(self.fans.len())
     }
 }
