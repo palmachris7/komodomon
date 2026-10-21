@@ -1,4 +1,5 @@
 use crate::smc::{Smc, SmcError, fourcc_str};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FanMode {
@@ -111,7 +112,10 @@ pub fn read_mode(smc: &Smc, fan: &Fan) -> FanMode {
 // Write path: only reached from `set_target`/`set_auto`, both root-only.
 pub fn write_mode(smc: &Smc, fan: &Fan, manual: bool) -> Result<(), SmcError> {
     match &fan.md_key {
-        Some(md) => smc.write(md, &[manual as u8]),
+        Some(md) => {
+            let bytes = encode_num(smc, md, manual as u8 as f32)?;
+            smc.write(md, &bytes)
+        }
         None => set_force_bit(smc, fan.index, manual),
     }
 }
@@ -126,13 +130,43 @@ pub fn clamp_target(fan: &Fan, rpm: f32) -> f32 {
     rpm.clamp(lo, hi).round()
 }
 
-/// Manual target for one fan. Mode first, then the target, so the hardware
-/// never accepts a new RPM while still in auto.
+/// M3/M4 keep the fans owned by the thermal manager, which reads back as
+/// `F0Md = 3` (SYSTEM); writing manual mode on top of that does not take. `Ftst`
+/// releases it. Measured on an M4 Pro: `Ftst` exists as `ui8`, so it takes one
+/// byte — mactop writes it as a 4-byte float, fails, and calls the key absent.
+const UNLOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn release_manager(smc: &Smc) -> Result<(), SmcError> {
+    if smc.exists("Ftst") {
+        let bytes = encode_num(smc, "Ftst", 0.0)?;
+        smc.write("Ftst", &bytes)?;
+    }
+    UNLOCKED.store(false, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Release the thermal manager once per process. Blocks for `UNLOCK_WAIT` the
+/// first time, because the SMC needs that long before manual mode sticks.
+fn ensure_unlocked(smc: &Smc) -> Result<bool, SmcError> {
+    if UNLOCKED.load(Ordering::Relaxed) || !smc.exists("Ftst") {
+        return Ok(false);
+    }
+    let bytes = encode_num(smc, "Ftst", 1.0)?;
+    smc.write("Ftst", &bytes)?;
+    std::thread::sleep(UNLOCK_WAIT);
+    UNLOCKED.store(true, Ordering::Relaxed);
+    Ok(true)
+}
+
+/// Manual target for one fan. Release the manager, then mode, then the target,
+/// so the hardware never accepts a new RPM while still in auto.
 pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
     let rpm = clamp_target(fan, rpm);
+    ensure_unlocked(smc)?;
     write_mode(smc, fan, true)?;
     let k = tg_key(fan);
-    let bytes = encode_rpm(smc, &k, rpm)?;
+    let bytes = encode_num(smc, &k, rpm)?;
     smc.write(&k, &bytes)?;
     Ok(rpm)
 }
@@ -159,11 +193,18 @@ fn set_force_bit(smc: &Smc, index: u32, on: bool) -> Result<(), SmcError> {
     smc.write("FS! ", &new.to_be_bytes())
 }
 
-pub fn encode_rpm(smc: &Smc, k: &str, rpm: f32) -> Result<Vec<u8>, SmcError> {
+/// Encode a value for key `k` using the type that key declares. Reads already
+/// spoke `flt `, `fpe2`, `ui8 ` and `ui16`; writes used to speak only the first
+/// two, and fan mode was pushed as a raw byte — which fails outright when the
+/// key is a 4-byte float, as `F<n>Md` is on some Apple Silicon.
+pub fn encode_num(smc: &Smc, k: &str, v: f32) -> Result<Vec<u8>, SmcError> {
     let info = smc.key_info(crate::smc::fourcc(k)?)?;
     match fourcc_str(info.data_type).as_str() {
-        "flt " => Ok(rpm.to_le_bytes().to_vec()),
-        "fpe2" => Ok(((rpm.clamp(0.0, 16383.0) * 4.0) as u16).to_be_bytes().to_vec()),
+        "flt " => Ok(v.to_le_bytes().to_vec()),
+        "fpe2" => Ok(((v.clamp(0.0, 16383.0) * 4.0) as u16).to_be_bytes().to_vec()),
+        "ui8 " => Ok(vec![v.clamp(0.0, 255.0) as u8]),
+        "ui16" => Ok((v.clamp(0.0, 65535.0) as u16).to_be_bytes().to_vec()),
+        // ponytail: unknown SMC type, refuse rather than guess a byte layout.
         _ => Err(SmcError::BadData),
     }
 }
@@ -203,3 +244,4 @@ mod tests {
         assert_eq!(clamp_target(&fan(0.0, 800.0), 0.0), 1000.0);
     }
 }
+

@@ -224,9 +224,19 @@ Guards, in `src/fan.rs`:
   `Left Fan did not stick — reads 2317 RPM AUTO` when the system reclaimed the fan.
   The setpoint is judged with macfan's 25 RPM tolerance; `Ac` is never used to judge,
   because the impeller ramps far slower than one poll.
-- No `Ftst` unlock. That key is Intel-era and does not exist on Apple Silicon
-  (`sources/mactop/internal/app/ioreport.m:2589`), so the M3/M4 unlock dance in
-  macfan is dead code here.
+- **The thermal manager must be released first.** On Apple Silicon the fans can be
+  owned by the thermal manager, which reads back as `F0Md = 3` (`SYSTEM`). Writing
+  manual mode on top of that does not take: `set_target` writes `Ftst = 1` first,
+  waits 3 s, then writes `F0Md = 1` and `F0Tg = rpm`. `set_all_auto` writes
+  `F0Md = 0` and releases with `Ftst = 0`. The first write of a session therefore
+  stalls for ~3 s; after that the release is held and control is instant.
+- **`Ftst` is one byte.** Measured on an M4 Pro: `Ftst` exists as `ui8`, size 1. It
+  is written as one byte. mactop pushes it as a 4-byte float, the write fails, and
+  its source concludes the key is absent on Apple Silicon
+  (`sources/mactop/internal/app/ioreport.m:2589`) — that conclusion is wrong.
+- **Write with the type the key declares.** `encode_num` covers `flt `, `fpe2`,
+  `ui8 ` and `ui16`, the same set `smc.rs` already decoded. Measured keys on an M4
+  Pro: `F0Tg` is `flt ` size 4, `F0Md` is `ui8 ` size 1.
 - Quitting restores every fan to automatic if anything was written
   (`fan_dirty`). The machine is never left pinned.
 

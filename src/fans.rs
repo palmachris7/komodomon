@@ -96,6 +96,9 @@ impl FanTelemetry {
             }
         }
         Ok(if stuck.is_empty() {
+            // Nothing is manual any more, so hand the fans back to the thermal
+            // manager instead of holding the release for no reason.
+            fan::release_manager(smc)?;
             format!("{} fans back to auto", self.fans.len())
         } else {
             format!("still not auto: {}", stuck.join(", "))
