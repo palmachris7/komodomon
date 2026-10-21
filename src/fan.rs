@@ -174,11 +174,13 @@ fn hold_test_mode(smc: &Smc) -> Result<(), SmcError> {
     Ok(())
 }
 
-/// Try manual mode straight away first: it just works on M1, and on M3/M4
+/// Try the requested mode straight away first: it just works on M1, and on M3/M4
 /// whenever the manager is not actively asserting mode 3. Only a rejection pays
 /// for the unlock, then the mode write is retried while `0x82` keeps coming back.
-fn enable_manual_mode(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
-    let mut last = match write_mode(smc, fan, true) {
+/// Both directions need this, not just manual: giving a fan back is also a mode
+/// write, and the manager rejects those for exactly the same reason.
+fn force_mode(smc: &Smc, fan: &Fan, manual: bool) -> Result<(), SmcError> {
+    let mut last = match write_mode(smc, fan, manual) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
@@ -190,7 +192,7 @@ fn enable_manual_mode(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
     }
     for _ in 0..MODE_RETRY_ATTEMPTS {
         std::thread::sleep(MODE_RETRY_DELAY);
-        match write_mode(smc, fan, true) {
+        match write_mode(smc, fan, manual) {
             Ok(()) => return Ok(()),
             Err(e @ SmcError::SmcResult(REJECTED)) => last = e,
             Err(e) => return Err(e),
@@ -203,7 +205,7 @@ fn enable_manual_mode(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
 /// accepts a new RPM while still in auto.
 pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
     let rpm = clamp_target(fan, rpm);
-    enable_manual_mode(smc, fan)?;
+    force_mode(smc, fan, true)?;
     let k = tg_key(fan);
     let bytes = encode_num(smc, &k, rpm)?;
     smc.write(&k, &bytes)?;
@@ -211,7 +213,7 @@ pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
 }
 
 pub fn set_auto(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
-    write_mode(smc, fan, false)?;
+    force_mode(smc, fan, false)?;
     // The firmware keeps a fan manual while its setpoint is still dialled in, so
     // free the dial as well. Insist like macfan's `fan_to_auto`: a setpoint that
     // refuses once leaves the fan stuck manual, so it gets ten tries. A failure
