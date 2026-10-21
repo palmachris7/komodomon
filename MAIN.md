@@ -237,8 +237,10 @@ Guards, in `src/fan.rs`:
 - **Write with the type the key declares.** `encode_num` covers `flt `, `fpe2`,
   `ui8 ` and `ui16`, the same set `smc.rs` already decoded. Measured keys on an M4
   Pro: `F0Tg` is `flt ` size 4, `F0Md` is `ui8 ` size 1.
-- Quitting restores every fan to automatic if anything was written
-  (`fan_dirty`). The machine is never left pinned.
+- **One owner for the restore.** `FanTelemetry::drop` writes every fan back to auto
+  when this process made it manual (`touched`) and `Q` did not ask to keep. A panic
+  or a lost terminal therefore cannot leave a fan pinned, and a manual mode set by
+  another fan app is not stomped, because nothing was written. `Q` skips it.
 
 CLI: `--fan-auto` is the recovery path and needs root:
 

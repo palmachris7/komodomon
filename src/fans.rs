@@ -19,12 +19,38 @@ pub struct FanTelemetry {
     pub temps: Option<Temps>,
     pub rpm_hist: Vec<Vec<f32>>,
     pub available: bool,
+    /// `Q`: the user wants their manual target to outlive this process.
+    pub keep: bool,
+    /// Have we written anything at all? Nothing to undo otherwise, and another
+    /// fan app holding manual mode is not ours to stomp on exit.
+    touched: bool,
+}
+
+impl Drop for FanTelemetry {
+    fn drop(&mut self) {
+        // A panic or a lost terminal skips the ordered shutdown in `app.rs`, so the
+        // fans go back to auto here as well. Restoring auto also releases the
+        // thermal manager; a bare `Ftst = 0` would leave them spinning at a fixed
+        // target with nothing in charge. Skipped entirely for `Q`.
+        if self.keep || !self.touched || !crate::smc::is_root() {
+            return;
+        }
+        let _ = self.set_all_auto();
+    }
 }
 
 impl FanTelemetry {
     pub fn new() -> Self {
         let smc = Smc::open().ok();
-        let mut t = Self { smc: None, fans: Vec::new(), temps: None, rpm_hist: Vec::new(), available: false };
+        let mut t = Self {
+            smc: None,
+            fans: Vec::new(),
+            temps: None,
+            rpm_hist: Vec::new(),
+            available: false,
+            keep: false,
+            touched: false,
+        };
         if let Some(smc) = smc {
             let fans = fan::discover(&smc).unwrap_or_default();
             let temps = Temps::discover(&smc);
@@ -70,6 +96,7 @@ impl FanTelemetry {
         let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
         let fan = self.fans.get(index).ok_or(SmcError::BadData)?.clone();
         let applied = fan::set_target(smc, &fan, rpm)?;
+        self.touched = true;
         fan::refresh(smc, &mut self.fans[index]);
         let now = &self.fans[index];
         // Report what the hardware did, not what we asked for.

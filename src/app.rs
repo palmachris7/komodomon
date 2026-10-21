@@ -36,10 +36,6 @@ pub struct AppState {
     pub fan_sel: usize,
     /// Last fan-control outcome, shown under the fan table.
     pub fan_msg: String,
-    /// True once a manual fan write happened, so quitting restores auto.
-    fan_dirty: bool,
-    /// Set by `Q`: keep the manual targets after exit instead of restoring auto.
-    fan_keep: bool,
     pub chip_name: String,
     pub ecpu_cores: u8,
     pub pcpu_cores: u8,
@@ -61,8 +57,6 @@ impl AppState {
             proc_tick: 0,
             fan_sel: 0,
             fan_msg: String::new(),
-            fan_dirty: false,
-            fan_keep: false,
             chip_name: String::new(),
             ecpu_cores: 0,
             pcpu_cores: 0,
@@ -157,15 +151,12 @@ impl AppState {
                             self.fan_step(cur);
                         }
                         KeyCode::Char('Q') if TABS[self.tab] == "THERMALS" => {
-                            self.fan_keep = true;
+                            self.fans.keep = true;
                             self.fan_msg = "keeping manual fan targets on exit".into();
                         }
                         KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
                             self.fan_msg = match self.fans.set_all_auto() {
-                                Ok(msg) => {
-                                    self.fan_dirty = true;
-                                    msg
-                                }
+                                Ok(msg) => msg,
                                 Err(e) => format!("fan write failed: {e}"),
                             };
                         }
@@ -254,11 +245,6 @@ impl AppState {
             }
         }
         self.collector.stop();
-        // Never leave the machine on a manual fan target we set ourselves,
-        // unless `Q` asked for exactly that.
-        if self.fan_dirty && !self.fan_keep && self.fans.writable() {
-            let _ = self.fans.set_all_auto();
-        }
         Ok(())
     }
 
@@ -266,10 +252,7 @@ impl AppState {
     fn fan_step(&mut self, rpm: f32) {
         let index = self.fan_sel;
         self.fan_msg = match self.fans.set_target(index, rpm) {
-            Ok(msg) => {
-                self.fan_dirty = true;
-                msg
-            }
+            Ok(msg) => msg,
             Err(e) => format!("fan write failed: {e}"),
         };
     }
