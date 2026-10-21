@@ -117,6 +117,11 @@ impl FanTelemetry {
         let fan = self.fans.get(index).ok_or(SmcError::BadData)?.clone();
         fan::set_auto(smc, &fan)?;
         fan::refresh(smc, &mut self.fans[index]);
+        // Hand the thermal manager back as soon as nothing is manual any more,
+        // instead of waiting for the exit path (macfan's `maybe_release_ftst`).
+        if self.fans.iter().all(|f| f.mode != FanMode::Manual) {
+            fan::release_manager(smc)?;
+        }
         let now = &self.fans[index];
         Ok(if now.mode == FanMode::Auto {
             format!("{} back to auto", fan.name)
@@ -137,11 +142,7 @@ impl FanTelemetry {
                 stuck.push(self.fans[i].name.clone());
             }
         }
-        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
         Ok(if stuck.is_empty() {
-            // Nothing is manual any more, so hand the fans back to the thermal
-            // manager instead of holding the release for no reason.
-            fan::release_manager(smc)?;
             format!("{} fans back to auto", self.fans.len())
         } else {
             format!("still not auto: {}", stuck.join(", "))

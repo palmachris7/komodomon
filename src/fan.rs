@@ -201,7 +201,15 @@ pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
 }
 
 pub fn set_auto(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
-    write_mode(smc, fan, false)
+    write_mode(smc, fan, false)?;
+    // The firmware keeps a fan manual while its setpoint is still dialled in, so
+    // free the dial as well — macfan's `fan_to_auto` does the same. Best effort:
+    // a setpoint that refuses must not undo the mode change that already landed.
+    let tg = tg_key(fan);
+    if let Ok(bytes) = encode_num(smc, &tg, 0.0) {
+        let _ = smc.write(&tg, &bytes);
+    }
+    Ok(())
 }
 
 fn force_bits(smc: &Smc) -> Result<u16, SmcError> {

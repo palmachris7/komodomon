@@ -244,7 +244,10 @@ Guards, in `src/fan.rs`:
   `0x82`. The sequence, after macfan: try `F0Md = 1` directly (that is all M1, and
   most M3/M4, need); only on `0x82` write `Ftst = 1`, wait 3 s, then retry the mode
   write every 100 ms up to 60 times. Only `0x82` is retried; any other error is
-  reported at once. `set_all_auto` writes `F0Md = 0` and releases with `Ftst = 0`.
+  reported at once. Going back to auto writes `F0Md = 0` **and** clears the setpoint
+  (`F0Tg = 0`, best effort), because the firmware keeps a fan manual while a target
+  is still dialled in — the same trap macfan dodges in `fan_to_auto`. `Ftst` is
+  released as soon as no fan reads `MANUAL` any more.
 - **Cost, stated plainly.** The first adjustment that hits a refusal blocks the
   render loop for 3 s of unlock plus up to 6 s of retries; every later adjustment in
   the session is immediate, because the release is held. macfan avoids the freeze
