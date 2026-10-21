@@ -783,9 +783,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let ctl = if s.fans.writable() {
                 let fan = &fans[s.fan_sel.min(fans.len() - 1)];
                 format!(
-                    "▸ {}   {}   [ ] 100 RPM   m lock now   a all auto   Q keep",
+                    "▸ {}   {}   ←→ 100 RPM   shift←→ 500   m auto/manual   f full   space {}",
                     fan.name,
                     crate::fans::FanTelemetry::mode_str(fan),
+                    if s.fan_linked { "linked" } else { "separate" },
                 )
             } else {
                 "read-only — run with sudo to change fan speed".to_string()
@@ -862,7 +863,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         } else if TABS[s.tab] == "PROCESSES" {
             " j/k move  / filter  Enter CPU/MEM  Esc back  q quit".to_string()
         } else if TABS[s.tab] == "THERMALS" {
-            " j/k fan   [ ] RPM   m lock   a all auto   Q keep   Esc back   q quit".to_string()
+            " ↑↓ fan   ←→ ±100   shift←→ ±500   m auto/manual   f full   a all auto   space link   Q keep   Esc back   q quit".to_string()
         } else {
             format!(" Esc back   1-9 views   +/- {}ms   q quit", s.interval_ms)
         },

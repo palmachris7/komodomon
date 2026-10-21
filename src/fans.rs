@@ -112,16 +112,32 @@ impl FanTelemetry {
         })
     }
 
-    pub fn set_all_auto(&mut self) -> Result<String, SmcError> {
+    pub fn set_auto(&mut self, index: usize) -> Result<String, SmcError> {
         let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
+        let fan = self.fans.get(index).ok_or(SmcError::BadData)?.clone();
+        fan::set_auto(smc, &fan)?;
+        fan::refresh(smc, &mut self.fans[index]);
+        let now = &self.fans[index];
+        Ok(if now.mode == FanMode::Auto {
+            format!("{} back to auto", fan.name)
+        } else {
+            format!(
+                "{} did not return to auto — reads {}",
+                fan.name,
+                Self::mode_str(now)
+            )
+        })
+    }
+
+    pub fn set_all_auto(&mut self) -> Result<String, SmcError> {
         let mut stuck = Vec::new();
-        for f in &mut self.fans {
-            fan::set_auto(smc, f)?;
-            fan::refresh(smc, f);
-            if f.mode != FanMode::Auto {
-                stuck.push(f.name.clone());
+        for i in 0..self.fans.len() {
+            self.set_auto(i)?;
+            if self.fans[i].mode != FanMode::Auto {
+                stuck.push(self.fans[i].name.clone());
             }
         }
+        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
         Ok(if stuck.is_empty() {
             // Nothing is manual any more, so hand the fans back to the thermal
             // manager instead of holding the release for no reason.

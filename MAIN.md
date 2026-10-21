@@ -199,14 +199,19 @@ Fan          RPM  Load              %  Mode    Range
  Right Fan  2400  █████░░░░░░░░░   40  SYSTEM  2317–7826
 Left Fan   avg 3050   peak 3400   min 2300   target 3120   steady
 Right Fan  avg 2400   peak 2400   min 2400   target 2400   steady
-▸ Left Fan   MANUAL   [ ] 100 RPM   m lock now   a all auto
+│▸Left Fan   MANUAL   ←→ 100 RPM   shift←→ 500   m auto/manual   f full   space linked
 ```
+
+The keys are macfan's, deliberately — no house dialect.
 
 | key | action |
 | --- | --- |
-| `j` / `k` | select fan |
-| `[` / `]` | target −/+ 100 RPM on the selected fan |
-| `m` | lock the selected fan at its current RPM |
+| `↑` / `↓` (or `j` / `k`) | select fan |
+| `←` / `→` | target ∓ 100 RPM |
+| `shift←` / `shift→` | target ∓ 500 RPM |
+| `m` | toggle the selected fan between manual and automatic |
+| `f` | full blast (target = `F0Mx`) |
+| `space` | link the fans so they move together |
 | `a` | every fan back to automatic |
 | `Q` | keep the manual targets after quitting (default: restore auto) |
 

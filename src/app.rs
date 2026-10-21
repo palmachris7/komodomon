@@ -34,6 +34,8 @@ pub struct AppState {
     proc_tick: u64,
     /// Fan selected in the Thermals view for manual control.
     pub fan_sel: usize,
+    /// Linked fans move together, like macfan's space toggle.
+    pub fan_linked: bool,
     /// Last fan-control outcome, shown under the fan table.
     pub fan_msg: String,
     pub chip_name: String,
@@ -56,6 +58,7 @@ impl AppState {
             processes: ProcessState::new(),
             proc_tick: 0,
             fan_sel: 0,
+            fan_linked: true,
             fan_msg: String::new(),
             chip_name: String::new(),
             ecpu_cores: 0,
@@ -134,21 +137,39 @@ impl AppState {
                                 self.focus = crate::ui::neighbor(self.focus, -1, 0, content_rect(size));
                             }
                         }
-                        KeyCode::Char(c @ ('[' | ']')) if TABS[self.tab] == "THERMALS" => {
-                            let step = if c == ']' { 100.0 } else { -100.0 };
-                            let Some(fan) = self.fans.fans.get(self.fan_sel) else { continue };
-                            let base = if fan.mode == crate::fan::FanMode::Manual {
-                                fan.target
+                        KeyCode::Right | KeyCode::Left if TABS[self.tab] == "THERMALS" => {
+                            let dir = if matches!(k.code, KeyCode::Right) { 1.0 } else { -1.0 };
+                            let step = if k.modifiers.contains(KeyModifiers::SHIFT) {
+                                500.0
                             } else {
-                                fan.actual
+                                100.0
                             };
-                            self.fan_step(base + step);
+                            self.fan_nudge(dir * step);
                         }
                         KeyCode::Char('m') if TABS[self.tab] == "THERMALS" => {
-                            let Some(cur) = self.fans.fans.get(self.fan_sel).map(|f| f.actual) else {
-                                continue;
+                            let manual = self
+                                .fans
+                                .fans
+                                .get(self.fan_sel)
+                                .is_some_and(|f| f.mode == crate::fan::FanMode::Manual);
+                            self.fan_msg = if manual {
+                                self.set_auto(self.fan_sel)
+                            } else {
+                                let cur = self.fans.fans[self.fan_sel].actual;
+                                self.write_target(self.fan_sel, cur)
                             };
-                            self.fan_step(cur);
+                        }
+                        KeyCode::Char('f') if TABS[self.tab] == "THERMALS" => {
+                            let top = self.fans.fans[self.fan_sel].max;
+                            self.fan_step(top);
+                        }
+                        KeyCode::Char(' ') if TABS[self.tab] == "THERMALS" => {
+                            self.fan_linked = !self.fan_linked;
+                            self.fan_msg = if self.fan_linked {
+                                "fans linked".into()
+                            } else {
+                                "fans separate".into()
+                            };
                         }
                         KeyCode::Char('Q') if TABS[self.tab] == "THERMALS" => {
                             self.fans.keep = true;
@@ -248,12 +269,46 @@ impl AppState {
         Ok(())
     }
 
-    /// Apply a manual target to the selected fan, clamped by `fan::set_target`.
+    /// Nudge the selected fan by `step`, starting from its setpoint when it is
+    /// already manual, so repeated presses climb instead of re-clamping.
+    fn fan_nudge(&mut self, step: f32) {
+        let Some(fan) = self.fans.fans.get(self.fan_sel) else { return };
+        let base = if fan.mode == crate::fan::FanMode::Manual {
+            fan.target
+        } else {
+            fan.actual
+        };
+        self.fan_step(base + step);
+    }
+
+    /// Linked fans move together, as in macfan.
     fn fan_step(&mut self, rpm: f32) {
-        let index = self.fan_sel;
-        self.fan_msg = match self.fans.set_target(index, rpm) {
+        let targets: Vec<usize> = if self.fan_linked {
+            (0..self.fans.fans.len()).collect()
+        } else {
+            vec![self.fan_sel]
+        };
+        for i in targets {
+            let msg = self.write_target(i, rpm);
+            if msg.starts_with("fan write failed") {
+                self.fan_msg = msg;
+                return;
+            }
+            self.fan_msg = msg;
+        }
+    }
+
+    fn write_target(&mut self, index: usize, rpm: f32) -> String {
+        match self.fans.set_target(index, rpm) {
             Ok(msg) => msg,
             Err(e) => format!("fan write failed: {e}"),
-        };
+        }
+    }
+
+    fn set_auto(&mut self, index: usize) -> String {
+        match self.fans.set_auto(index) {
+            Ok(msg) => msg,
+            Err(e) => format!("fan write failed: {e}"),
+        }
     }
 }
