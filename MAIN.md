@@ -233,6 +233,17 @@ prompt costs nothing: the panel says `fan changes need sudo (Touch ID) — cance
 and stays read-only. Before authorizing, the control line reads
 `read-only — change a fan and macOS asks for Touch ID`.
 
+To get the fingerprint instead of the password, `sudo` has to be willing to ask for
+it. On macOS 14+ that is a two-line file you create once (there is a commented
+template at `/etc/pam.d/sudo_local.template`):
+
+```sh
+sudo sh -c 'echo "auth sufficient pam_tid.so" >> /etc/pam.d/sudo_local'
+```
+
+Without it the same prompt asks for the password, in the same place, with the same
+behaviour — the fan flow does not care which one answered.
+
 Guards, in `src/fan.rs`:
 
 - The daemon refuses to start without root, so there is no unprivileged write path.
