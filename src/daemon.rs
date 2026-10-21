@@ -218,7 +218,7 @@ fn exec(smc: &Smc, fans: &mut [Fan], desired: &mut [Desired], cmd: &str) -> Stri
             }
             let stuck: Vec<&str> = fans
                 .iter()
-                .filter(|f| f.mode != FanMode::Auto)
+                .filter(|f| f.mode == FanMode::Manual)
                 .map(|f| f.name.as_str())
                 .collect();
             let msg = if !problems.is_empty() {

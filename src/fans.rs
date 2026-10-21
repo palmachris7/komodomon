@@ -58,6 +58,14 @@ pub struct FanTelemetry {
     pending_msg: Vec<String>,
 }
 
+/// Only `Manual` means the restore failed. `System` (mode 3) is the firmware's own
+/// automatic mode and `Auto` (0) is latitude control: both are the manager back in
+/// charge. macfan draws the line in the same place, and counting `System` as a
+/// failure kept `Ftst` held forever.
+fn still_manual(mode: FanMode) -> bool {
+    mode == FanMode::Manual
+}
+
 impl Drop for FanTelemetry {
     fn drop(&mut self) {
         if !self.touched {
@@ -221,7 +229,7 @@ impl FanTelemetry {
         for f in &self.fans {
             let mut now = f.clone();
             fan::refresh(smc, &mut now);
-            if now.mode != FanMode::Auto {
+            if still_manual(now.mode) {
                 stuck.push(f.name.clone());
             }
         }
@@ -253,6 +261,14 @@ mod tests {
             mode,
             md_key: None,
         }
+    }
+
+    #[test]
+    fn only_manual_counts_as_a_failed_restore() {
+        assert!(still_manual(FanMode::Manual));
+        assert!(!still_manual(FanMode::Auto));
+        // The one that kept `Ftst` held: mode 3 is the firmware's automatic mode.
+        assert!(!still_manual(FanMode::System));
     }
 
     #[test]
