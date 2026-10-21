@@ -282,10 +282,28 @@ Guards, in `src/fan.rs`:
 - **Write with the type the key declares.** `encode_num` covers `flt `, `fpe2`,
   `ui8 ` and `ui16`, the same set `smc.rs` already decoded. Measured keys on an M4
   Pro: `F0Tg` is `flt ` size 4, `F0Md` is `ui8 ` size 1.
-- **One owner for the restore.** `FanTelemetry::drop` writes every fan back to auto
-  when this process made it manual (`touched`) and `Q` did not ask to keep. A panic
-  or a lost terminal therefore cannot leave a fan pinned, and a manual mode set by
-  another fan app is not stomped, because nothing was written. `Q` skips it.
+- **One owner for the restore.** The root helper owns `Ftst` and hands it back on
+  every exit except an explicit keep, not only on the restore path. `drop`
+  announces the keep with `K`; after that the helper releases the manager. Any other
+  way out — `Q`, EOF when the TUI dies, a panic — releases it, because a held `Ftst`
+  with nobody asserting a target is the state that makes the fans hunt up and down
+  while the safety loop chases the temperature. `FanTelemetry::drop` writes every fan
+  back to auto when this process made it manual (`touched`) and `Q` did not ask to
+  keep, so a manual mode set by another fan app is not stomped.
+- **Re-assert every 2 s, like macfan.** The helper remembers `Desired::{Untouched,
+  Auto, Manual(rpm)}` per fan and, on each idle timeout, puts back what the system
+  reclaimed: a manual fan that fell back is re-engaged at the remembered setpoint, an
+  auto fan that came back manual is released. A fan never written stays
+  `Untouched` and is not touched. Without this pass macOS silently takes a fan back
+  and the target sits in `F0Tg` doing nothing.
+
+`Q` (keep) deliberately leaves `Ftst` held and the target dialled in, exactly as
+macfan does. Nothing is asserting it after the process exits, so the recovery is the
+same as for any stuck state:
+
+```sh
+sudo komodomon --fan-auto
+```
 
 CLI: `--fan-auto` is the recovery path and needs root:
 

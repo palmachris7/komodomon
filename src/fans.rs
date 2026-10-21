@@ -60,17 +60,21 @@ pub struct FanTelemetry {
 
 impl Drop for FanTelemetry {
     fn drop(&mut self) {
-        if self.keep || !self.touched {
+        if !self.touched {
             return;
         }
         // A panic or a lost terminal skips the ordered shutdown in `app.rs`, so the
         // fans go back to auto here as well. Restoring auto also releases the
         // thermal manager; a bare `Ftst = 0` would leave them spinning at a fixed
-        // target with nothing in charge.
+        // target with nothing in charge. `keep` is the one deliberate exception, and
+        // it has to be announced, otherwise the helper hands the manager back.
         if let Some(control) = self.control.take() {
-            // The helper is the only writer, so it does the restore before dying.
-            control.restore_and_shutdown();
-        } else if crate::smc::is_root() {
+            if self.keep {
+                control.shutdown_keep();
+            } else {
+                control.restore_and_shutdown();
+            }
+        } else if !self.keep && crate::smc::is_root() {
             let _ = self.set_all_auto();
         }
     }

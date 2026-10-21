@@ -146,6 +146,12 @@ const MODE_RETRY_ATTEMPTS: usize = 60;
 const MODE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
+/// Is the thermal manager currently held by us? Read by the helper on the way out
+/// so a normal exit hands it back.
+pub fn holds_manager() -> bool {
+    UNLOCKED.load(Ordering::Relaxed)
+}
+
 pub fn release_manager(smc: &Smc) -> Result<(), SmcError> {
     if smc.exists("Ftst") {
         let bytes = encode_num(smc, "Ftst", 0.0)?;

@@ -77,6 +77,13 @@ impl FanControl {
         self.shutdown();
     }
 
+    /// Stop the helper, keeping the manual targets and the held thermal manager.
+    pub fn shutdown_keep(mut self) {
+        let _ = writeln!(self.stdin, "K");
+        let _ = self.stdin.flush();
+        self.shutdown();
+    }
+
     /// Tell the helper to stop, then wait for it.
     pub fn shutdown(mut self) {
         let _ = writeln!(self.stdin, "Q");
