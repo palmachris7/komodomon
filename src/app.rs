@@ -294,6 +294,9 @@ impl AppState {
             return Ok(false);
         }
         crate::terminal_suspend()?;
+        // Touch ID shows a system dialog; the password fallback shows a prompt. Say
+        // which one is coming, so a still screen is not mistaken for a freeze.
+        eprintln!("komodomon: Touch ID (or password) once, to change fan speed");
         let ok = std::process::Command::new("sudo")
             .arg("-v")
             .status()

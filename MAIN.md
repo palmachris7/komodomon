@@ -233,16 +233,15 @@ prompt costs nothing: the panel says `fan changes need sudo (Touch ID) — cance
 and stays read-only. Before authorizing, the control line reads
 `read-only — change a fan and macOS asks for Touch ID`.
 
-To get the fingerprint instead of the password, `sudo` has to be willing to ask for
-it. On macOS 14+ that is a two-line file you create once (there is a commented
-template at `/etc/pam.d/sudo_local.template`):
+The fingerprint comes from `sudo` itself, not from us: `/etc/pam.d/sudo` includes
+`sudo_local` before any password module, and on a Mac with Touch ID enrolled that
+file normally already carries `auth sufficient pam_tid.so`. Nothing to install, and
+nothing for this app to do differently — `sudo -v` is what raises the dialog. Without
+that line (or without a sensor) the same prompt asks for the password, in the same
+place, with the same behaviour.
 
-```sh
-sudo sh -c 'echo "auth sufficient pam_tid.so" >> /etc/pam.d/sudo_local'
-```
-
-Without it the same prompt asks for the password, in the same place, with the same
-behaviour — the fan flow does not care which one answered.
+Stated before handing over the terminal, so a still screen is not mistaken for a
+freeze: `komodomon: Touch ID (or password) once, to change fan speed`.
 
 Guards, in `src/fan.rs`:
 
