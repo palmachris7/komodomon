@@ -115,6 +115,11 @@ impl fmt::Display for SmcError {
             SmcError::Call(kr) => write!(f, "SMC call failed (kern {kr:#x})"),
             SmcError::KeyNotFound => write!(f, "SMC key not found"),
             SmcError::NotPrivileged => write!(f, "permission denied (run with sudo)"),
+            SmcError::SmcResult(0x82) => write!(
+                f,
+                "the thermal manager is holding the fans (SMC 0x82) — try again"
+            ),
+            SmcError::SmcResult(0x86) => write!(f, "SMC key is not writable"),
             SmcError::SmcResult(r) => write!(f, "SMC error result {r:#x}"),
             SmcError::BadData => write!(f, "unexpected SMC data"),
             SmcError::Interrupted => write!(f, "interrupted"),

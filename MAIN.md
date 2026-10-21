@@ -224,12 +224,18 @@ Guards, in `src/fan.rs`:
   `Left Fan did not stick — reads 2317 RPM AUTO` when the system reclaimed the fan.
   The setpoint is judged with macfan's 25 RPM tolerance; `Ac` is never used to judge,
   because the impeller ramps far slower than one poll.
-- **The thermal manager must be released first.** On Apple Silicon the fans can be
-  owned by the thermal manager, which reads back as `F0Md = 3` (`SYSTEM`). Writing
-  manual mode on top of that does not take: `set_target` writes `Ftst = 1` first,
-  waits 3 s, then writes `F0Md = 1` and `F0Tg = rpm`. `set_all_auto` writes
-  `F0Md = 0` and releases with `Ftst = 0`. The first write of a session therefore
-  stalls for ~3 s; after that the release is held and control is instant.
+- **The thermal manager must be released, but only when it refuses.** On M3/M4 the
+  fans sit in `F0Md = 3` (`SYSTEM`) and are turned fully off while the machine is
+  cool, which is why `Ac` reads 0 RPM at idle. Manual mode is then rejected with SMC
+  `0x82`. The sequence, after macfan: try `F0Md = 1` directly (that is all M1, and
+  most M3/M4, need); only on `0x82` write `Ftst = 1`, wait 3 s, then retry the mode
+  write every 100 ms up to 60 times. Only `0x82` is retried; any other error is
+  reported at once. `set_all_auto` writes `F0Md = 0` and releases with `Ftst = 0`.
+- **Cost, stated plainly.** The first adjustment that hits a refusal blocks the
+  render loop for 3 s of unlock plus up to 6 s of retries; every later adjustment in
+  the session is immediate, because the release is held. macfan avoids the freeze
+  with a dedicated control thread — not worth the extra machinery here until the
+  freeze actually annoys someone.
 - **`Ftst` is one byte.** Measured on an M4 Pro: `Ftst` exists as `ui8`, size 1. It
   is written as one byte. mactop pushes it as a 4-byte float, the write fails, and
   its source concludes the key is absent on Apple Silicon

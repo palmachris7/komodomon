@@ -131,10 +131,15 @@ pub fn clamp_target(fan: &Fan, rpm: f32) -> f32 {
 }
 
 /// M3/M4 keep the fans owned by the thermal manager, which reads back as
-/// `F0Md = 3` (SYSTEM); writing manual mode on top of that does not take. `Ftst`
-/// releases it. Measured on an M4 Pro: `Ftst` exists as `ui8`, so it takes one
-/// byte — mactop writes it as a 4-byte float, fails, and calls the key absent.
+/// `F0Md = 3` (SYSTEM) and turns them fully off while the machine is cool. Manual
+/// mode is then rejected with SMC `0x82` until `Ftst = 1` makes it yield. Measured
+/// on an M4 Pro: `Ftst` exists as `ui8`, so it takes one byte — mactop writes it as
+/// a 4-byte float, fails, and calls the key absent.
 const UNLOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// `0x82` is the only retryable result: the manager is still holding the fans.
+const REJECTED: u8 = 0x82;
+const MODE_RETRY_ATTEMPTS: usize = 60;
+const MODE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
 pub fn release_manager(smc: &Smc) -> Result<(), SmcError> {
@@ -146,25 +151,49 @@ pub fn release_manager(smc: &Smc) -> Result<(), SmcError> {
     Ok(())
 }
 
-/// Release the thermal manager once per process. Blocks for `UNLOCK_WAIT` the
-/// first time, because the SMC needs that long before manual mode sticks.
-fn ensure_unlocked(smc: &Smc) -> Result<bool, SmcError> {
-    if UNLOCKED.load(Ordering::Relaxed) || !smc.exists("Ftst") {
-        return Ok(false);
+/// Take the fans away from the thermal manager. Blocks for `UNLOCK_WAIT`, because
+/// the firmware needs that long to let go.
+fn hold_test_mode(smc: &Smc) -> Result<(), SmcError> {
+    if !smc.exists("Ftst") {
+        return Ok(());
     }
     let bytes = encode_num(smc, "Ftst", 1.0)?;
     smc.write("Ftst", &bytes)?;
     std::thread::sleep(UNLOCK_WAIT);
     UNLOCKED.store(true, Ordering::Relaxed);
-    Ok(true)
+    Ok(())
 }
 
-/// Manual target for one fan. Release the manager, then mode, then the target,
-/// so the hardware never accepts a new RPM while still in auto.
+/// Try manual mode straight away first: it just works on M1, and on M3/M4
+/// whenever the manager is not actively asserting mode 3. Only a rejection pays
+/// for the unlock, then the mode write is retried while `0x82` keeps coming back.
+fn enable_manual_mode(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
+    let mut last = match write_mode(smc, fan, true) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if !matches!(last, SmcError::SmcResult(REJECTED)) {
+        return Err(last);
+    }
+    if !UNLOCKED.load(Ordering::Relaxed) {
+        hold_test_mode(smc)?;
+    }
+    for _ in 0..MODE_RETRY_ATTEMPTS {
+        std::thread::sleep(MODE_RETRY_DELAY);
+        match write_mode(smc, fan, true) {
+            Ok(()) => return Ok(()),
+            Err(e @ SmcError::SmcResult(REJECTED)) => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Manual target for one fan. Mode first, then the target, so the hardware never
+/// accepts a new RPM while still in auto.
 pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
     let rpm = clamp_target(fan, rpm);
-    ensure_unlocked(smc)?;
-    write_mode(smc, fan, true)?;
+    enable_manual_mode(smc, fan)?;
     let k = tg_key(fan);
     let bytes = encode_num(smc, &k, rpm)?;
     smc.write(&k, &bytes)?;
