@@ -1,6 +1,6 @@
 // Read-only fan + temp telemetry, plus the root-only write path.
 // Logic from macfan fan.rs/temps.rs/smc.rs.
-use crate::control::{FanControl, Job};
+use crate::control::{FanControl, Reply};
 use crate::fan::{self, Fan, FanMode};
 use crate::smc::{Smc, SmcError};
 use crate::temps::Temps;
@@ -42,7 +42,8 @@ pub fn auto_report(fan: &Fan, now: &Fan) -> String {
 
 pub struct FanTelemetry {
     smc: Option<Smc>,
-    /// Root-only writer thread; absent when there is nothing we could write.
+    /// Root helper process that owns the write path; absent until the user
+    /// authorizes, and absent for good if they refuse.
     control: Option<FanControl>,
     pub fans: Vec<Fan>,
     pub temps: Option<Temps>,
@@ -53,23 +54,25 @@ pub struct FanTelemetry {
     /// Have we written anything at all? Nothing to undo otherwise, and another
     /// fan app holding manual mode is not ours to stomp on exit.
     touched: bool,
+    /// Messages from finished writes, waiting to be shown.
+    pending_msg: Vec<String>,
 }
 
 impl Drop for FanTelemetry {
     fn drop(&mut self) {
-        // Drain the writer first, so the restore below is the last thing that
-        // touches the fans instead of racing an in-flight job.
-        if let Some(c) = self.control.take() {
-            c.shutdown();
+        if self.keep || !self.touched {
+            return;
         }
         // A panic or a lost terminal skips the ordered shutdown in `app.rs`, so the
         // fans go back to auto here as well. Restoring auto also releases the
         // thermal manager; a bare `Ftst = 0` would leave them spinning at a fixed
-        // target with nothing in charge. Skipped entirely for `Q`.
-        if self.keep || !self.touched || !crate::smc::is_root() {
-            return;
+        // target with nothing in charge.
+        if let Some(control) = self.control.take() {
+            // The helper is the only writer, so it does the restore before dying.
+            control.restore_and_shutdown();
+        } else if crate::smc::is_root() {
+            let _ = self.set_all_auto();
         }
-        let _ = self.set_all_auto();
     }
 }
 
@@ -85,6 +88,7 @@ impl FanTelemetry {
             available: false,
             keep: false,
             touched: false,
+            pending_msg: Vec::new(),
         };
         if let Some(smc) = smc {
             let fans = fan::discover(&smc).unwrap_or_default();
@@ -94,9 +98,6 @@ impl FanTelemetry {
             t.temps = Some(temps);
             t.smc = Some(smc);
             t.available = true;
-            if crate::smc::is_root() {
-                t.control = Some(FanControl::spawn());
-            }
         }
         t
     }
@@ -125,63 +126,81 @@ impl FanTelemetry {
         }
     }
 
-    /// Fan writes need root; the SMC read path does not.
-    pub fn writable(&self) -> bool {
-        self.smc.is_some() && crate::smc::is_root()
+    /// Can a fan change go through right now? Either the helper is up, or this
+    /// process is already root and can write directly.
+    pub fn ready(&self) -> bool {
+        self.smc.is_some() && self.control.is_some()
+    }
+
+    /// Start the root helper after the caller has collected privileges. Returns
+    /// false when `sudo -n` refused, which means the authorization did not take.
+    pub fn connect(&mut self) -> bool {
+        if self.control.is_none() {
+            self.control = FanControl::connect();
+        }
+        self.control.is_some()
     }
 
     /// Ask for a manual target. Returns at once; `drain` collects the outcome,
     /// because freeing the fans can take seconds and must not stall the render.
     pub fn request_target(&mut self, index: usize, rpm: f32) {
-        let Some(fan) = self.fans.get(index).cloned() else { return };
         self.touched = true;
-        if let Some(c) = &self.control {
-            c.send(Job::Target { index, fan, rpm });
-        }
+        self.send(&format!("T {index} {rpm:.0}"));
     }
 
     pub fn request_auto(&mut self, index: usize) {
-        let Some(fan) = self.fans.get(index).cloned() else { return };
         self.touched = true;
-        if let Some(c) = &self.control {
-            c.send(Job::Auto { index, fan });
-        }
+        self.send(&format!("A {index}"));
     }
 
     pub fn request_all_auto(&mut self) {
         self.touched = true;
-        if let Some(c) = &self.control {
-            c.send(Job::AllAuto {
-                fans: self.fans.clone(),
-            });
+        self.send("AA");
+    }
+
+    fn send(&mut self, cmd: &str) {
+        match &mut self.control {
+            Some(control) => control.send(cmd),
+            None => self.pending_msg.push(crate::daemon::NOT_PRIVILEGED.into()),
         }
     }
 
     /// Hand the thermal manager back once nothing reads `MANUAL` any more.
-    pub fn request_release(&self) {
+    pub fn request_release(&mut self) {
         if self.fans.iter().all(|f| f.mode != FanMode::Manual)
-            && let Some(c) = &self.control
+            && let Some(control) = &mut self.control
         {
-            c.send(Job::Release);
+            control.send("R");
         }
     }
 
     /// Apply finished writes and hand back the messages to show.
     pub fn drain(&mut self) -> Vec<String> {
-        let Some(c) = &self.control else { return Vec::new() };
-        let mut out = Vec::new();
-        for reply in c.drain() {
-            if let Some(fan) = reply.fan
-                && let Some(slot) = self.fans.get_mut(reply.index)
-            {
-                *slot = fan;
-            }
-            out.push(reply.msg);
+        let replies: Vec<Reply> = match &self.control {
+            Some(control) => control.drain(),
+            None => Vec::new(),
+        };
+        for reply in replies {
+            self.apply(reply);
         }
+        let out = std::mem::take(&mut self.pending_msg);
         if !out.is_empty() {
             self.request_release();
         }
         out
+    }
+
+    fn apply(&mut self, reply: Reply) {
+        if let Some(index) = reply.index
+            && let Some(fan) = self.fans.get_mut(index)
+        {
+            fan.actual = reply.actual;
+            fan.target = reply.target;
+            if let Some(mode) = reply.mode {
+                fan.mode = mode;
+            }
+        }
+        self.pending_msg.push(reply.msg);
     }
 
     /// Synchronous, because the exit path and `--fan-auto` have nothing to render

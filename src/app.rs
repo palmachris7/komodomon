@@ -145,6 +145,9 @@ impl AppState {
                             } else {
                                 100.0
                             };
+                            if !self.authorize_fans(t)? {
+                                continue;
+                            }
                             self.fan_nudge(dir * step);
                         }
                         KeyCode::Char('m') if TABS[self.tab] == "THERMALS" => {
@@ -153,6 +156,9 @@ impl AppState {
                                 .fans
                                 .get(self.fan_sel)
                                 .is_some_and(|f| f.mode == crate::fan::FanMode::Manual);
+                            if !self.authorize_fans(t)? {
+                                continue;
+                            }
                             if manual {
                                 self.set_auto(self.fan_sel);
                             } else {
@@ -161,6 +167,9 @@ impl AppState {
                             }
                         }
                         KeyCode::Char('f') if TABS[self.tab] == "THERMALS" => {
+                            if !self.authorize_fans(t)? {
+                                continue;
+                            }
                             let top = self.fans.fans[self.fan_sel].max;
                             self.fan_step(top);
                         }
@@ -177,6 +186,9 @@ impl AppState {
                             self.fan_msg = "keeping manual fan targets on exit".into();
                         }
                         KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
+                            if !self.authorize_fans(t)? {
+                                continue;
+                            }
                             self.fans.request_all_auto();
                             self.fan_msg = "applying…".to_string();
                         }
@@ -270,6 +282,37 @@ impl AppState {
 
     /// Nudge the selected fan by `step`, starting from its setpoint when it is
     /// already manual, so repeated presses climb instead of re-clamping.
+    /// Fan writes are root-only, and the TUI is not root. Ask for the privilege
+    /// only when a change is actually requested: hand the terminal to sudo so PAM
+    /// can show Touch ID (with `pam_tid`) or the password, then start the helper
+    /// and take the terminal back.
+    fn authorize_fans(&mut self, t: &mut DefaultTerminal) -> io::Result<bool> {
+        if self.fans.ready() {
+            return Ok(true);
+        }
+        if self.fans.fans.is_empty() {
+            return Ok(false);
+        }
+        crate::terminal_suspend()?;
+        let ok = std::process::Command::new("sudo")
+            .arg("-v")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        crate::terminal_resume()?;
+        // The suspend/resume wrote to the screen behind the TUI's back.
+        t.clear()?;
+        if !ok {
+            self.fan_msg = crate::daemon::NOT_PRIVILEGED.to_string();
+            return Ok(false);
+        }
+        if !self.fans.connect() {
+            self.fan_msg = "fan helper did not start".to_string();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Collect what the fan thread finished. Runs every loop turn, so a write that
     /// took seconds to unlock still lands the moment it is done, not on the next tick.
     fn apply_fan_replies(&mut self) {

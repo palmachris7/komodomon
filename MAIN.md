@@ -224,10 +224,18 @@ The keys are macfan's, deliberately — no house dialect.
 | `a` | every fan back to automatic |
 | `Q` | keep the manual targets after quitting (default: restore auto) |
 
+**No sudo to launch.** The TUI always runs as you. The first fan change suspends the
+terminal, runs `sudo -v` so PAM can ask for Touch ID (with `pam_tid` configured for
+`sudo`) or the password, then starts `komodomon --fan-daemon` with `sudo -n`. That
+helper is the only process that touches the SMC write path; the TUI talks to it over
+a line protocol on stdin/stdout (`src/daemon.rs` ↔ `src/control.rs`). Refusing the
+prompt costs nothing: the panel says `fan changes need sudo (Touch ID) — cancelled`
+and stays read-only. Before authorizing, the control line reads
+`read-only — change a fan and macOS asks for Touch ID`.
+
 Guards, in `src/fan.rs`:
 
-- Writes are refused unless root. Without root the view says
-  `read-only — run with sudo to change fan speed` and the keys do nothing useful.
+- The daemon refuses to start without root, so there is no unprivileged write path.
 - `clamp_target` keeps every target inside the firmware band `F0Mn..F0Mx`. A `Mn`
   that reads as `0` is treated as a probe artefact and floored at 1000 RPM, so a
   bad read can never stop an impeller.

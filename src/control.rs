@@ -1,167 +1,161 @@
-//! Fan writes run on their own thread, with their own SMC connection.
+//! Client side of the fan helper (`daemon.rs`), which owns the SMC write path.
 //!
-//! Freeing the fans from the thermal manager costs up to 9 s of sleeping on the
-//! first rejection (`Ftst`, then retries). Doing that inside the key handler froze
-//! the whole TUI, so the work is handed to this worker and the render loop only
-//! sends a job and drains the replies. Same split as macfan's `control.rs`, minus
-//! its state machine: the worker reports what the hardware read back, nothing else.
-use std::sync::mpsc::{self, Receiver, Sender};
+//! Writes never happen in this process: a job is a line on the helper's stdin and
+//! the answer comes back on its stdout. A reader thread keeps that async, so the
+//! UI sends and drains instead of waiting for the unlock to finish.
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 
-use crate::fan::{self, Fan, FanMode};
-use crate::fans::{auto_report, target_report};
-use crate::smc::Smc;
-
-pub enum Job {
-    Target { index: usize, fan: Fan, rpm: f32 },
-    Auto { index: usize, fan: Fan },
-    AllAuto { fans: Vec<Fan> },
-    /// Drop the thermal-manager hold once nothing is manual any more.
-    Release,
-}
+use crate::fan::FanMode;
 
 pub struct Reply {
-    pub index: usize,
-    /// Refreshed fan, so the panel shows reality as soon as the write lands.
-    pub fan: Option<Fan>,
+    pub index: Option<usize>,
+    pub mode: Option<FanMode>,
+    pub actual: f32,
+    pub target: f32,
     pub msg: String,
 }
 
 pub struct FanControl {
-    jobs: Sender<Job>,
-    done: Receiver<Reply>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<Reply>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl FanControl {
-    pub fn spawn() -> Self {
-        let (jobs, job_rx) = mpsc::channel::<Job>();
-        let (reply_tx, done) = mpsc::channel::<Reply>();
-        let worker = std::thread::spawn(move || worker(job_rx, reply_tx));
-        Self {
-            jobs,
-            done,
-            worker: Some(worker),
-        }
+    /// Start the helper as root. `sudo -n` never prompts: the password or Touch ID
+    /// has already been collected by the caller, so this either connects or fails.
+    pub fn connect() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let mut child = Command::new("sudo")
+            .arg("-n")
+            .arg(exe)
+            .arg("--fan-daemon")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (tx, replies) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if let Some(reply) = parse(&line) {
+                    if tx.send(reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Some(Self {
+            child,
+            stdin,
+            replies,
+            reader: Some(reader),
+        })
     }
 
-    pub fn send(&self, job: Job) {
-        // The worker only dies when the sender is gone, so a failed send means
-        // there is nobody left to write; the next poll reports the stale state.
-        let _ = self.jobs.send(job);
+    pub fn send(&mut self, cmd: &str) {
+        // A dead helper is reported by the missing reply, not by a panic here.
+        let _ = writeln!(self.stdin, "{cmd}");
+        let _ = self.stdin.flush();
     }
 
     pub fn drain(&self) -> Vec<Reply> {
-        self.done.try_iter().collect()
+        self.replies.try_iter().collect()
     }
 
-    /// Block until the in-flight job finishes, then let the thread go.
+    /// Send every fan back to auto, then stop the helper.
+    pub fn restore_and_shutdown(mut self) {
+        let _ = writeln!(self.stdin, "AA");
+        let _ = self.stdin.flush();
+        self.shutdown();
+    }
+
+    /// Tell the helper to stop, then wait for it.
     pub fn shutdown(mut self) {
-        drop(self.jobs);
-        if let Some(handle) = self.worker.take() {
-            // Returns once the queue is empty and the in-flight job finished.
+        let _ = writeln!(self.stdin, "Q");
+        let _ = self.stdin.flush();
+        if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
+        let _ = self.child.wait();
     }
 }
 
-fn worker(jobs: Receiver<Job>, done: Sender<Reply>) {
-    let Ok(smc) = Smc::open() else {
-        // No connection: say so instead of leaving the panel waiting forever.
-        for job in jobs {
-            let index = match job {
-                Job::Target { index, .. } | Job::Auto { index, .. } => index,
-                _ => 0,
-            };
-            let _ = done.send(Reply {
-                index,
-                fan: None,
-                msg: "fan control: AppleSMC unavailable".into(),
-            });
-        }
-        return;
+pub(crate) fn parse(line: &str) -> Option<Reply> {
+    // `<index|-> <mode|-> <actual> <target> <message>`
+    let mut parts = line.splitn(5, ' ');
+    let index = match parts.next()? {
+        "-" => None,
+        v => Some(v.parse().ok()?),
     };
-
-    while let Ok(job) = jobs.recv() {
-        let (index, fan, msg) = match job {
-            Job::Target { index, fan, rpm } => match fan::set_target(&smc, &fan, rpm) {
-                Ok(applied) => {
-                    let mut now = fan.clone();
-                    fan::refresh(&smc, &mut now);
-                    (index, Some(now.clone()), target_report(&fan, applied, &now))
-                }
-                Err(e) => (index, None, format!("fan write failed: {e}")),
-            },
-            Job::Auto { index, fan } => match fan::set_auto(&smc, &fan) {
-                Ok(()) => {
-                    let mut now = fan.clone();
-                    fan::refresh(&smc, &mut now);
-                    (index, Some(now.clone()), auto_report(&fan, &now))
-                }
-                Err(e) => (index, None, format!("fan write failed: {e}")),
-            },
-            Job::AllAuto { fans } => {
-                let mut problems = Vec::new();
-                for f in &fans {
-                    if let Err(e) = fan::set_auto(&smc, f) {
-                        problems.push(format!("{}: {e}", f.name));
-                    }
-                }
-                let mut stuck = Vec::new();
-                for f in &fans {
-                    let mut now = f.clone();
-                    fan::refresh(&smc, &mut now);
-                    if now.mode != FanMode::Auto {
-                        stuck.push(f.name.clone());
-                    }
-                }
-                if problems.is_empty() && stuck.is_empty() {
-                    let _ = fan::release_manager(&smc);
-                }
-                let msg = if !problems.is_empty() {
-                    format!("fan write failed: {}", problems.join("; "))
-                } else if !stuck.is_empty() {
-                    format!("still not auto: {}", stuck.join(", "))
-                } else {
-                    format!("{} fans back to auto", fans.len())
-                };
-                (0, None, msg)
-            }
-            Job::Release => {
-                let msg = match fan::release_manager(&smc) {
-                    Ok(()) => "thermal manager released".to_string(),
-                    Err(e) => format!("fan write failed: {e}"),
-                };
-                (0, None, msg)
-            }
-        };
-        let _ = done.send(Reply { index, fan, msg });
-    }
+    let mode = match parts.next()? {
+        "-" => None,
+        v => Some(match v {
+            "1" => FanMode::Manual,
+            "0" => FanMode::Auto,
+            _ => FanMode::System,
+        }),
+    };
+    let actual = parts.next()?.parse().ok()?;
+    let target = parts.next()?.parse().ok()?;
+    let msg = parts.next().unwrap_or_default().to_string();
+    Some(Reply {
+        index,
+        mode,
+        actual,
+        target,
+        msg,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    /// The UI must never wait on a write: a job is answered on the channel, even
-    /// when the answer is a refusal.
     #[test]
-    fn the_writer_answers_instead_of_making_the_ui_wait() {
-        if Smc::open().is_err() {
-            return;
-        }
-        let control = FanControl::spawn();
-        control.send(Job::Release);
-        let mut replies = Vec::new();
-        for _ in 0..200 {
-            replies.extend(control.drain());
-            if !replies.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        control.shutdown();
-        assert_eq!(replies.len(), 1);
-        assert!(!replies[0].msg.is_empty());
+    fn a_reply_carries_what_the_hardware_read_back() {
+        let r = parse("0 1 4120 4120 Left Fan -> 4120 RPM (manual)").unwrap();
+        assert_eq!(r.index, Some(0));
+        assert!(matches!(r.mode, Some(FanMode::Manual)));
+        assert_eq!(r.actual, 4120.0);
+        assert_eq!(r.target, 4120.0);
+        assert_eq!(r.msg, "Left Fan -> 4120 RPM (manual)");
+    }
+
+    #[test]
+    fn the_client_reads_what_the_helper_writes() {
+        use crate::fan::Fan;
+        let fan = Fan {
+            index: 0,
+            name: "Left Fan".into(),
+            min: 2317.0,
+            max: 7826.0,
+            actual: 4120.0,
+            target: 4120.0,
+            mode: FanMode::Manual,
+            md_key: None,
+        };
+        let line = crate::daemon::reply(0, &fan, "ok".into());
+        let r = parse(&line).expect("the helper line must parse");
+        assert_eq!(r.index, Some(0));
+        assert!(matches!(r.mode, Some(FanMode::Manual)));
+        assert_eq!(r.actual, 4120.0);
+        assert_eq!(r.target, 4120.0);
+        assert_eq!(r.msg, "ok");
+    }
+
+    #[test]
+    fn a_reply_without_a_fan_still_reports_its_message() {
+        let r = parse("- - 0 0 2 fans back to auto").unwrap();
+        assert_eq!(r.index, None);
+        assert!(r.mode.is_none());
+        assert_eq!(r.msg, "2 fans back to auto");
     }
 }

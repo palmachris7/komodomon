@@ -795,17 +795,17 @@ pub fn draw(f: &mut Frame, s: &AppState) {
 
             // Manual fan control. Only offered when running as root, since the
             // SMC write path is root-only; otherwise just say so.
-            let ctl = if s.fans.writable() {
+            let ctl = if s.fans.ready() {
                 format!(
                     "←→ ±100 RPM   ⇧←→ ±500   m auto/manual   f full   a all auto   space {}",
                     if s.fan_linked { "linked" } else { "separate" },
                 )
             } else {
-                "read-only — run with sudo to change fan speed".to_string()
+                "read-only — change a fan and macOS asks for Touch ID".to_string()
             };
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(ctl, Style::new().fg(if s.fans.writable() { WARM } else { DIM })),
+                    Span::styled(ctl, Style::new().fg(if s.fans.ready() { WARM } else { DIM })),
                     Span::styled(
                         if s.fan_msg.is_empty() {
                             String::new()
