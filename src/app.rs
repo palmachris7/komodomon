@@ -72,6 +72,7 @@ impl AppState {
     pub fn run(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
         let mut last = Instant::now();
         while self.running {
+            self.apply_fan_replies();
             t.draw(|f| crate::ui::draw(f, self))?;
             let tick = Duration::from_millis(self.interval_ms);
             let timeout = tick.saturating_sub(last.elapsed());
@@ -152,12 +153,12 @@ impl AppState {
                                 .fans
                                 .get(self.fan_sel)
                                 .is_some_and(|f| f.mode == crate::fan::FanMode::Manual);
-                            self.fan_msg = if manual {
-                                self.set_auto(self.fan_sel)
+                            if manual {
+                                self.set_auto(self.fan_sel);
                             } else {
                                 let cur = self.fans.fans[self.fan_sel].actual;
-                                self.write_target(self.fan_sel, cur)
-                            };
+                                self.write_target(self.fan_sel, cur);
+                            }
                         }
                         KeyCode::Char('f') if TABS[self.tab] == "THERMALS" => {
                             let top = self.fans.fans[self.fan_sel].max;
@@ -176,10 +177,8 @@ impl AppState {
                             self.fan_msg = "keeping manual fan targets on exit".into();
                         }
                         KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
-                            self.fan_msg = match self.fans.set_all_auto() {
-                                Ok(msg) => msg,
-                                Err(e) => format!("fan write failed: {e}"),
-                            };
+                            self.fans.request_all_auto();
+                            self.fan_msg = "applying…".to_string();
                         }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.interval_ms = (self.interval_ms + 500).min(10000);
@@ -271,6 +270,14 @@ impl AppState {
 
     /// Nudge the selected fan by `step`, starting from its setpoint when it is
     /// already manual, so repeated presses climb instead of re-clamping.
+    /// Collect what the fan thread finished. Runs every loop turn, so a write that
+    /// took seconds to unlock still lands the moment it is done, not on the next tick.
+    fn apply_fan_replies(&mut self) {
+        if let Some(msg) = self.fans.drain().pop() {
+            self.fan_msg = msg;
+        }
+    }
+
     fn fan_nudge(&mut self, step: f32) {
         let Some(fan) = self.fans.fans.get(self.fan_sel) else { return };
         let base = if fan.mode == crate::fan::FanMode::Manual {
@@ -289,26 +296,19 @@ impl AppState {
             vec![self.fan_sel]
         };
         for i in targets {
-            let msg = self.write_target(i, rpm);
-            if msg.starts_with("fan write failed") {
-                self.fan_msg = msg;
-                return;
-            }
-            self.fan_msg = msg;
+            self.write_target(i, rpm);
         }
     }
 
-    fn write_target(&mut self, index: usize, rpm: f32) -> String {
-        match self.fans.set_target(index, rpm) {
-            Ok(msg) => msg,
-            Err(e) => format!("fan write failed: {e}"),
-        }
+    /// Queue a target. The write happens on the fan thread, so a refusal that
+    /// costs seconds of unlock no longer freezes the panel; `drain` reports back.
+    fn write_target(&mut self, index: usize, rpm: f32) {
+        self.fans.request_target(index, rpm);
+        self.fan_msg = "applying…".to_string();
     }
 
-    fn set_auto(&mut self, index: usize) -> String {
-        match self.fans.set_auto(index) {
-            Ok(msg) => msg,
-            Err(e) => format!("fan write failed: {e}"),
-        }
+    fn set_auto(&mut self, index: usize) {
+        self.fans.request_auto(index);
+        self.fan_msg = "applying…".to_string();
     }
 }

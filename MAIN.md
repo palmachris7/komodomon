@@ -246,13 +246,17 @@ Guards, in `src/fan.rs`:
   write every 100 ms up to 60 times. Only `0x82` is retried; any other error is
   reported at once. Going back to auto writes `F0Md = 0` **and** clears the setpoint
   (`F0Tg = 0`, best effort), because the firmware keeps a fan manual while a target
-  is still dialled in — the same trap macfan dodges in `fan_to_auto`. `Ftst` is
+  is still dialled in — the same trap macfan dodges in `fan_to_auto`, with the same
+  ten retries 50 ms apart. `Ftst` is
   released as soon as no fan reads `MANUAL` any more.
-- **Cost, stated plainly.** The first adjustment that hits a refusal blocks the
-  render loop for 3 s of unlock plus up to 6 s of retries; every later adjustment in
-  the session is immediate, because the release is held. macfan avoids the freeze
-  with a dedicated control thread — not worth the extra machinery here until the
-  freeze actually annoys someone.
+- **Writes never block the render** (`src/control.rs`). Every fan write is a job on
+  a worker thread with its own SMC connection; the panel sends and keeps drawing,
+  then drains the reply at the top of the loop. The unlock therefore costs its 3 s
+  plus up to 6 s of retries **in the worker**, and the keys stay live throughout.
+  Same split as macfan, without its `Desired` state machine: the reply carries the
+  fan as re-read from the hardware, which is the only state we trust.
+- The exit path is the exception: `Drop` joins the worker first (so the restore is
+  the last thing touching the fans), then restores auto synchronously.
 - **`Ftst` is one byte.** Measured on an M4 Pro: `Ftst` exists as `ui8`, size 1. It
   is written as one byte. mactop pushes it as a 4-byte float, the write fails, and
   its source concludes the key is absent on Apple Silicon

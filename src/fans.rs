@@ -1,5 +1,6 @@
 // Read-only fan + temp telemetry, plus the root-only write path.
 // Logic from macfan fan.rs/temps.rs/smc.rs.
+use crate::control::{FanControl, Job};
 use crate::fan::{self, Fan, FanMode};
 use crate::smc::{Smc, SmcError};
 use crate::temps::Temps;
@@ -13,8 +14,36 @@ fn target_stuck(fan: &Fan, applied: f32) -> bool {
     fan.mode == FanMode::Manual && (fan.target - applied).abs() <= TG_TOLERANCE
 }
 
+/// Report what the hardware did, not what we asked for.
+pub fn target_report(fan: &Fan, applied: f32, now: &Fan) -> String {
+    if target_stuck(now, applied) {
+        format!("{} → {applied:.0} RPM (manual)", fan.name)
+    } else {
+        format!(
+            "{} did not stick — reads {:.0} RPM {}",
+            fan.name,
+            now.target,
+            FanTelemetry::mode_str(now)
+        )
+    }
+}
+
+pub fn auto_report(fan: &Fan, now: &Fan) -> String {
+    if now.mode == FanMode::Auto {
+        format!("{} back to auto", fan.name)
+    } else {
+        format!(
+            "{} did not return to auto — reads {}",
+            fan.name,
+            FanTelemetry::mode_str(now)
+        )
+    }
+}
+
 pub struct FanTelemetry {
     smc: Option<Smc>,
+    /// Root-only writer thread; absent when there is nothing we could write.
+    control: Option<FanControl>,
     pub fans: Vec<Fan>,
     pub temps: Option<Temps>,
     pub rpm_hist: Vec<Vec<f32>>,
@@ -28,6 +57,11 @@ pub struct FanTelemetry {
 
 impl Drop for FanTelemetry {
     fn drop(&mut self) {
+        // Drain the writer first, so the restore below is the last thing that
+        // touches the fans instead of racing an in-flight job.
+        if let Some(c) = self.control.take() {
+            c.shutdown();
+        }
         // A panic or a lost terminal skips the ordered shutdown in `app.rs`, so the
         // fans go back to auto here as well. Restoring auto also releases the
         // thermal manager; a bare `Ftst = 0` would leave them spinning at a fixed
@@ -44,6 +78,7 @@ impl FanTelemetry {
         let smc = Smc::open().ok();
         let mut t = Self {
             smc: None,
+            control: None,
             fans: Vec::new(),
             temps: None,
             rpm_hist: Vec::new(),
@@ -59,6 +94,9 @@ impl FanTelemetry {
             t.temps = Some(temps);
             t.smc = Some(smc);
             t.available = true;
+            if crate::smc::is_root() {
+                t.control = Some(FanControl::spawn());
+            }
         }
         t
     }
@@ -92,60 +130,87 @@ impl FanTelemetry {
         self.smc.is_some() && crate::smc::is_root()
     }
 
-    pub fn set_target(&mut self, index: usize, rpm: f32) -> Result<String, SmcError> {
-        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
-        let fan = self.fans.get(index).ok_or(SmcError::BadData)?.clone();
-        let applied = fan::set_target(smc, &fan, rpm)?;
+    /// Ask for a manual target. Returns at once; `drain` collects the outcome,
+    /// because freeing the fans can take seconds and must not stall the render.
+    pub fn request_target(&mut self, index: usize, rpm: f32) {
+        let Some(fan) = self.fans.get(index).cloned() else { return };
         self.touched = true;
-        fan::refresh(smc, &mut self.fans[index]);
-        let now = &self.fans[index];
-        // Report what the hardware did, not what we asked for.
-        Ok(if target_stuck(now, applied) {
-            format!("{} → {applied:.0} RPM (manual)", fan.name)
-        } else {
-            format!(
-                "{} did not stick — reads {:.0} RPM {}",
-                fan.name,
-                now.target,
-                Self::mode_str(now)
-            )
-        })
-    }
-
-    pub fn set_auto(&mut self, index: usize) -> Result<String, SmcError> {
-        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
-        let fan = self.fans.get(index).ok_or(SmcError::BadData)?.clone();
-        fan::set_auto(smc, &fan)?;
-        fan::refresh(smc, &mut self.fans[index]);
-        // Hand the thermal manager back as soon as nothing is manual any more,
-        // instead of waiting for the exit path (macfan's `maybe_release_ftst`).
-        if self.fans.iter().all(|f| f.mode != FanMode::Manual) {
-            fan::release_manager(smc)?;
+        if let Some(c) = &self.control {
+            c.send(Job::Target { index, fan, rpm });
         }
-        let now = &self.fans[index];
-        Ok(if now.mode == FanMode::Auto {
-            format!("{} back to auto", fan.name)
-        } else {
-            format!(
-                "{} did not return to auto — reads {}",
-                fan.name,
-                Self::mode_str(now)
-            )
-        })
     }
 
+    pub fn request_auto(&mut self, index: usize) {
+        let Some(fan) = self.fans.get(index).cloned() else { return };
+        self.touched = true;
+        if let Some(c) = &self.control {
+            c.send(Job::Auto { index, fan });
+        }
+    }
+
+    pub fn request_all_auto(&mut self) {
+        self.touched = true;
+        if let Some(c) = &self.control {
+            c.send(Job::AllAuto {
+                fans: self.fans.clone(),
+            });
+        }
+    }
+
+    /// Hand the thermal manager back once nothing reads `MANUAL` any more.
+    pub fn request_release(&self) {
+        if self.fans.iter().all(|f| f.mode != FanMode::Manual)
+            && let Some(c) = &self.control
+        {
+            c.send(Job::Release);
+        }
+    }
+
+    /// Apply finished writes and hand back the messages to show.
+    pub fn drain(&mut self) -> Vec<String> {
+        let Some(c) = &self.control else { return Vec::new() };
+        let mut out = Vec::new();
+        for reply in c.drain() {
+            if let Some(fan) = reply.fan
+                && let Some(slot) = self.fans.get_mut(reply.index)
+            {
+                *slot = fan;
+            }
+            out.push(reply.msg);
+        }
+        if !out.is_empty() {
+            self.request_release();
+        }
+        out
+    }
+
+    /// Synchronous, because the exit path and `--fan-auto` have nothing to render
+    /// and must be finished before the process goes away.
     pub fn set_all_auto(&mut self) -> Result<String, SmcError> {
-        let mut stuck = Vec::new();
-        for i in 0..self.fans.len() {
-            self.set_auto(i)?;
-            if self.fans[i].mode != FanMode::Auto {
-                stuck.push(self.fans[i].name.clone());
+        let smc = self.smc.as_ref().ok_or(SmcError::ServiceNotFound)?;
+        let mut problems = Vec::new();
+        for f in &self.fans {
+            if let Err(e) = fan::set_auto(smc, f) {
+                problems.push(format!("{}: {e}", f.name));
             }
         }
-        Ok(if stuck.is_empty() {
-            format!("{} fans back to auto", self.fans.len())
-        } else {
+        let mut stuck = Vec::new();
+        for f in &self.fans {
+            let mut now = f.clone();
+            fan::refresh(smc, &mut now);
+            if now.mode != FanMode::Auto {
+                stuck.push(f.name.clone());
+            }
+        }
+        if problems.is_empty() && stuck.is_empty() {
+            fan::release_manager(smc)?;
+        }
+        Ok(if !problems.is_empty() {
+            format!("fan write failed: {}", problems.join("; "))
+        } else if !stuck.is_empty() {
             format!("still not auto: {}", stuck.join(", "))
+        } else {
+            format!("{} fans back to auto", self.fans.len())
         })
     }
 }

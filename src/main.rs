@@ -1,6 +1,7 @@
 mod app;
 mod apple_mem;
 mod components;
+mod control;
 mod fan;
 mod fans;
 mod metrics;

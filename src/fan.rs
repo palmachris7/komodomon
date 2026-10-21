@@ -123,6 +123,10 @@ pub fn write_mode(smc: &Smc, fan: &Fan, manual: bool) -> Result<(), SmcError> {
 /// Floor used when the firmware reports `Mn == 0`: a missing minimum is a
 /// probe artefact, not a licence to stop the impeller.
 const SAFE_FLOOR: f32 = 1000.0;
+/// Clearing the setpoint on the way back to auto, as macfan's `fan_to_auto` does:
+/// ten attempts, 50 ms apart.
+const TG_CLEAR_ATTEMPTS: usize = 10;
+const TG_CLEAR_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub fn clamp_target(fan: &Fan, rpm: f32) -> f32 {
     let lo = if fan.min > 0.0 { fan.min } else { SAFE_FLOOR };
@@ -203,11 +207,17 @@ pub fn set_target(smc: &Smc, fan: &Fan, rpm: f32) -> Result<f32, SmcError> {
 pub fn set_auto(smc: &Smc, fan: &Fan) -> Result<(), SmcError> {
     write_mode(smc, fan, false)?;
     // The firmware keeps a fan manual while its setpoint is still dialled in, so
-    // free the dial as well — macfan's `fan_to_auto` does the same. Best effort:
-    // a setpoint that refuses must not undo the mode change that already landed.
+    // free the dial as well. Insist like macfan's `fan_to_auto`: a setpoint that
+    // refuses once leaves the fan stuck manual, so it gets ten tries. A failure
+    // here never undoes the mode change that already landed.
     let tg = tg_key(fan);
     if let Ok(bytes) = encode_num(smc, &tg, 0.0) {
-        let _ = smc.write(&tg, &bytes);
+        for _ in 0..TG_CLEAR_ATTEMPTS {
+            if smc.write(&tg, &bytes).is_ok() {
+                break;
+            }
+            std::thread::sleep(TG_CLEAR_DELAY);
+        }
     }
     Ok(())
 }
