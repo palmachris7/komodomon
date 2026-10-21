@@ -190,17 +190,26 @@ different granularities, not a contradiction.
 
 ### Fan control (implemented, root-only)
 
-Control lives inside the Thermals view, not in a separate view: the fan table sits
-under the two charts and gets a selection mark, a control line, and keys.
+Control lives inside the Thermals view, not in a separate view: under the two
+charts, one box per fan, drawn the way macfan draws it.
 
 ```text
-Fan          RPM  Load              %  Mode    Range
-▸Left Fan   3120  ███████░░░░░░░   52  MANUAL  2317–7826
- Right Fan  2400  █████░░░░░░░░░   40  SYSTEM  2317–7826
-Left Fan   avg 3050   peak 3400   min 2300   target 3120   steady
-Right Fan  avg 2400   peak 2400   min 2400   target 2400   steady
-│▸Left Fan   MANUAL   ←→ 100 RPM   shift←→ 500   m auto/manual   f full   space linked
+┏▶ Left Fan  MANUAL  linked ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ 4120 RPM  target  4120    2317–7826   avg 4073  rising                       ┃
+┃████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  33%                        ┃
+┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+┌  Right Fan  SYSTEM ────────────────────────────────────────────────────────┐
+│ 2410 RPM  target  2400    2317–7826   avg 2400  steady                      │
+│█░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   2%                        │
+└────────────────────────────────────────────────────────────────────────────┘
+←→ ±100 RPM   ⇧←→ ±500   m auto/manual   f full   a all auto   space linked
 ```
+
+The selected fan gets a thick border in the accent colour and a `▶` title mark;
+the others stay plain. The bar is `(actual - F0Mn) / (F0Mx - F0Mn)`, so an idle fan
+reads empty and full blast reads full, instead of a percentage of nothing the user
+can act on. Kept from the old summary line: `avg` over the window and the net
+trend, which macfan does not show.
 
 The keys are macfan's, deliberately — no house dialect.
 

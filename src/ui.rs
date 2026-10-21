@@ -1,12 +1,13 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
-use crate::theme::{ACCENT, BRIGHT, DIM, WARM, temp_color, usage_color};
+use crate::fan::Fan;
+use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, WARM, temp_color, usage_color};
 
 /// Overview grid regions, shared by drawing and hit-testing.
 pub struct OverviewLayout {
@@ -211,6 +212,81 @@ fn draw_fan_chart(f: &mut Frame, area: Rect, fans: &[crate::fan::Fan], hist: &[V
 
 /// `overview_chart`, but the chart carries one RPM line per fan instead of a
 /// single series. Same box, title and value line, so Thermals reads like CPU.
+/// One fan as macfan draws it: border thickens for the selected fan, the bar spans
+/// the firmware band `min..max` so an idle fan reads as empty and full blast as
+/// full, and the window's net move is kept from the old summary line.
+fn fan_box(f: &mut Frame, area: Rect, fan: &Fan, sel: bool, linked: bool, hist: &[f32]) {
+    if area.width < 24 || area.height < 4 {
+        return;
+    }
+    let mode = crate::fans::FanTelemetry::mode_str(fan);
+    let manual = mode == "MANUAL";
+    let block = Block::bordered()
+        .border_type(if sel { BorderType::Thick } else { BorderType::Plain })
+        .border_style(Style::new().fg(if sel { ACCENT } else { BORDER_NORMAL }))
+        .title(Line::from(vec![
+            Span::styled(
+                format!("{} {}", if sel { "▶" } else { " " }, fan.name),
+                Style::new().fg(if sel { ACCENT } else { BRIGHT }).bold(),
+            ),
+            Span::styled(format!("  {mode} "), Style::new().fg(if manual { WARM } else { DIM })),
+            if sel && linked {
+                Span::styled("  linked", Style::new().fg(DIM).italic())
+            } else {
+                Span::raw("")
+            },
+        ]));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let avg = if hist.is_empty() {
+        fan.actual
+    } else {
+        hist.iter().sum::<f32>() / hist.len() as f32
+    };
+    // Net move across the window, not against its own average.
+    let delta = fan.actual - hist.first().copied().unwrap_or(fan.actual);
+    let (trend, trend_color) = if hist.len() < 3 || delta.abs() < 25.0 {
+        ("steady", DIM)
+    } else if delta > 0.0 {
+        ("rising", WARM)
+    } else {
+        ("falling", crate::theme::COOL)
+    };
+
+    let target_color = if manual { WARM } else { DIM };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{:>5.0}", fan.actual), Style::new().fg(BRIGHT).bold()),
+            Span::styled(" RPM  target ", Style::new().fg(DIM)),
+            Span::styled(format!("{:>5.0}", fan.target), Style::new().fg(target_color).bold()),
+            Span::styled(
+                format!("    {:.0}–{:.0}", fan.min, fan.max),
+                Style::new().fg(DIM),
+            ),
+            Span::styled(format!("   avg {avg:.0}"), Style::new().fg(DIM)),
+            Span::styled(format!("  {trend}"), Style::new().fg(trend_color)),
+        ])),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    // The bar is the fraction of the band the fan is actually running at.
+    let span = (fan.max - fan.min).max(1.0);
+    let ratio = ((fan.actual - fan.min) / span).clamp(0.0, 1.0);
+    let bar_w = (inner.width as usize).saturating_sub(12).clamp(4, 48);
+    let filled = (ratio * bar_w as f32).round() as usize;
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled)),
+                Style::new().fg(usage_color(ratio * 100.0)),
+            ),
+            Span::styled(format!(" {:>3.0}%", ratio * 100.0), Style::new().fg(DIM)),
+        ])),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+}
+
 fn fan_overview_chart(
     f: &mut Frame,
     area: Rect,
@@ -693,99 +769,35 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             }
 
-            // Under the boxes: one row per fan, then what its window did.
+            // One box per fan, macfan-shaped: thick border on the selected fan,
+            // the bar spans the firmware band instead of an abstract percentage.
             let n = fans.len() as u16;
-            let rest =
-                Layout::vertical([Constraint::Length(n + 1), Constraint::Length(n), Constraint::Min(0)])
-                    .split(v[2]);
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!(
-                        " {:<10}{:>7}  {:<14}{:>5}  {:<7}{}",
-                        "Fan", "RPM", "Load", "%", "Mode", "Range"
-                    ),
-                    Style::new().fg(DIM),
-                ))),
-                Rect::new(rest[0].x, rest[0].y, rest[0].width, 1),
-            );
-            let bar_w = 14usize;
+            let box_h = 4u16;
+            let rows = Layout::vertical([
+                Constraint::Length(box_h * n),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(v[2]);
             for (i, fan) in fans.iter().enumerate() {
-                let row = rest[0].y + 1 + i as u16;
-                if row >= rest[0].bottom() {
-                    break;
-                }
-                let mode = crate::fans::FanTelemetry::mode_str(fan);
-                let ratio = (fan.actual / fan.max.max(1.0)).clamp(0.0, 1.0);
-                let color = usage_color(ratio * 100.0);
-                let filled = (ratio * bar_w as f32).round() as usize;
-                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-                let name: String = fan.name.chars().take(10).collect();
-                let mark = if i == s.fan_sel { "▸" } else { " " };
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(mark.to_string(), Style::new().fg(ACCENT)),
-                        Span::styled(format!("{name:<10}"), Style::new().fg(BRIGHT).bold()),
-                        Span::styled(format!("{:>7.0}", fan.actual), Style::new().fg(color).bold()),
-                        Span::styled("  ", Style::new()),
-                        Span::styled(format!("{bar:<14}"), Style::new().fg(color)),
-                        Span::styled(format!("{:>5.0}  ", ratio * 100.0), Style::new().fg(DIM)),
-                        Span::styled(
-                            format!("{mode:<7}"),
-                            Style::new().fg(if mode == "AUTO" { DIM } else { WARM }),
-                        ),
-                        Span::styled(format!("{:.0}–{:.0}", fan.min, fan.max), Style::new().fg(DIM)),
-                    ])),
-                    Rect::new(rest[0].x, row, rest[0].width, 1),
+                let area = Rect::new(
+                    rows[0].x,
+                    rows[0].y + i as u16 * box_h,
+                    rows[0].width,
+                    box_h,
                 );
-            }
-
-            for (i, fan) in fans.iter().enumerate() {
-                let row = rest[1].y + i as u16;
-                if row >= rest[1].bottom() {
+                if area.bottom() > rows[0].bottom() {
                     break;
                 }
                 let hist = s.fans.rpm_hist.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                let avg = if hist.is_empty() {
-                    fan.actual
-                } else {
-                    hist.iter().sum::<f32>() / hist.len() as f32
-                };
-                let peak = hist.iter().copied().fold(fan.actual, f32::max);
-                let floor = hist.iter().copied().fold(fan.actual, f32::min);
-                // Net move across the window, not against its own average.
-                let delta = fan.actual - hist.first().copied().unwrap_or(fan.actual);
-                let (trend, trend_color) = if hist.len() < 3 || delta.abs() < 25.0 {
-                    ("steady ", DIM)
-                } else if delta > 0.0 {
-                    ("rising ", WARM)
-                } else {
-                    ("falling", crate::theme::COOL)
-                };
-                let name: String = fan.name.chars().take(10).collect();
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(format!("{name:<10} "), Style::new().fg(DIM)),
-                        Span::styled(format!("avg {:>5.0}", avg), Style::new().fg(DIM)),
-                        Span::styled(
-                            format!("   peak {:>5.0}", peak),
-                            Style::new().fg(usage_color(peak / fan.max.max(1.0) * 100.0)),
-                        ),
-                        Span::styled(format!("   min {:>5.0}", floor), Style::new().fg(DIM)),
-                        Span::styled(format!("   target {:>5.0}", fan.target), Style::new().fg(DIM)),
-                        Span::styled(format!("   {trend}"), Style::new().fg(trend_color)),
-                    ])),
-                    Rect::new(rest[1].x, row, rest[1].width, 1),
-                );
+                fan_box(f, area, fan, i == s.fan_sel, s.fan_linked, hist);
             }
 
             // Manual fan control. Only offered when running as root, since the
             // SMC write path is root-only; otherwise just say so.
             let ctl = if s.fans.writable() {
-                let fan = &fans[s.fan_sel.min(fans.len() - 1)];
                 format!(
-                    "▸ {}   {}   ←→ 100 RPM   shift←→ 500   m auto/manual   f full   space {}",
-                    fan.name,
-                    crate::fans::FanTelemetry::mode_str(fan),
+                    "←→ ±100 RPM   ⇧←→ ±500   m auto/manual   f full   a all auto   space {}",
                     if s.fan_linked { "linked" } else { "separate" },
                 )
             } else {
@@ -803,7 +815,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                         Style::new().fg(DIM),
                     ),
                 ])),
-                Rect::new(rest[2].x, rest[2].y, rest[2].width, 1),
+                Rect::new(rows[1].x, rows[1].y, rows[1].width, 1),
             );
         }
         _ => {
@@ -891,6 +903,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     // Focus is drawn as an accent border by the widgets themselves,
     // so the panel title stays readable.
 }
+
 
 
 
