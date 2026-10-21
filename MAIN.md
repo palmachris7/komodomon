@@ -36,35 +36,17 @@ Rust terminal monitor for Apple Silicon performance, thermals, power, processes,
 - Fan RPM, target RPM, limits, and mode.
 - Live charts and short history buffers.
 
-### Fan control
+### Fans (read-only)
 
-- Read-only by default.
-- Explicit fan-control menu.
-- Confirmation before the first SMC write.
-- Manual and automatic modes.
-- Per-fan or linked-fan control.
-- RPM clamped to hardware-reported limits.
-- Read-back verification after every write.
-- `a` action to restore all fans to automatic mode.
-- Automatic restoration on recoverable exit paths; no program can clean up after `SIGKILL`, power loss, or kernel failure.
-- Clear warning that manual control writes directly to the SMC.
-- No automatic fan changes based only on temperature in the first version.
+- Fan reading only: RPM, target RPM, limits, and mode.
+- **No fan control.** KomodoMon never writes to the SMC.
+- If another tool holds a fan manual, the view says `MANUAL`; that is information, not an offer to change it.
 
 ## Safety model
 
-1. Normal startup performs no SMC writes.
-2. Fan control requires an explicit menu action and root privileges.
-3. SMC writes run outside the render loop.
-4. Every write is verified by reading the value back.
-5. Sensor or SMC errors stop manual control and attempt automatic mode.
-6. The control state is visible: `AUTO`, `MANUAL`, or `SYSTEM`.
-7. Quit restores automatic control by default.
-8. Keeping manual settings requires an explicit confirmation.
-9. Provide a recovery command:
-
-```bash
-sudo komodomon --fan-auto
-```
+1. No SMC writes anywhere in the program. The write path is deleted, not disabled, so no flag or key can reach it.
+2. `--fan-status` reads fans and exits; it needs no privileges.
+3. Errors in a sensor or SMC key only affect that panel.
 
 ## Design direction
 
@@ -188,134 +170,6 @@ Two temperature sources are shown deliberately and labelled: macmon die averages
 (`CPU` / `GPU`) and the full SMC `T*` scan (`SMC  N sensors  avg  hot`). They are
 different granularities, not a contradiction.
 
-### Fan control (implemented, root-only)
-
-Control lives inside the Thermals view, not in a separate view: under the two
-charts, one box per fan, drawn the way macfan draws it.
-
-```text
-┏▶ Left Fan  MANUAL  linked ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
-┃ 4120 RPM  target  4120    2317–7826   avg 4073  rising                       ┃
-┃████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  33%                        ┃
-┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-┌  Right Fan  SYSTEM ────────────────────────────────────────────────────────┐
-│ 2410 RPM  target  2400    2317–7826   avg 2400  steady                      │
-│█░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   2%                        │
-└────────────────────────────────────────────────────────────────────────────┘
-←→ ±100 RPM   ⇧←→ ±500   m auto/manual   f full   a all auto   space linked
-```
-
-The selected fan gets a thick border in the accent colour and a `▶` title mark;
-the others stay plain. The bar is `(actual - F0Mn) / (F0Mx - F0Mn)`, so an idle fan
-reads empty and full blast reads full, instead of a percentage of nothing the user
-can act on. Kept from the old summary line: `avg` over the window and the net
-trend, which macfan does not show.
-
-The keys are macfan's, deliberately — no house dialect.
-
-| key | action |
-| --- | --- |
-| `↑` / `↓` (or `j` / `k`) | select fan |
-| `←` / `→` | target ∓ 100 RPM |
-| `shift←` / `shift→` | target ∓ 500 RPM |
-| `m` | toggle the selected fan between manual and automatic |
-| `f` | full blast (target = `F0Mx`) |
-| `space` | link the fans so they move together |
-| `a` | every fan back to automatic |
-| `Q` | keep the manual targets after quitting (default: restore auto) |
-
-**No sudo to launch.** The TUI always runs as you. The first fan change suspends the
-terminal, runs `sudo -v` so PAM can ask for Touch ID (with `pam_tid` configured for
-`sudo`) or the password, then starts `komodomon --fan-daemon` with `sudo -n`. That
-helper is the only process that touches the SMC write path; the TUI talks to it over
-a line protocol on stdin/stdout (`src/daemon.rs` ↔ `src/control.rs`). Refusing the
-prompt costs nothing: the panel says `fan changes need sudo (Touch ID) — cancelled`
-and stays read-only. Before authorizing, the control line reads
-`read-only — change a fan and macOS asks for Touch ID`.
-
-The fingerprint comes from `sudo` itself, not from us: `/etc/pam.d/sudo` includes
-`sudo_local` before any password module, and on a Mac with Touch ID enrolled that
-file normally already carries `auth sufficient pam_tid.so`. Nothing to install, and
-nothing for this app to do differently — `sudo -v` is what raises the dialog. Without
-that line (or without a sensor) the same prompt asks for the password, in the same
-place, with the same behaviour.
-
-Stated before handing over the terminal, so a still screen is not mistaken for a
-freeze: `komodomon: Touch ID (or password) once, to change fan speed`.
-
-Guards, in `src/fan.rs`:
-
-- The daemon refuses to start without root, so there is no unprivileged write path.
-- `clamp_target` keeps every target inside the firmware band `F0Mn..F0Mx`. A `Mn`
-  that reads as `0` is treated as a probe artefact and floored at 1000 RPM, so a
-  bad read can never stop an impeller.
-- `set_target` writes the mode first, then the target, so the hardware never takes
-  a new RPM while still in auto.
-- **Read-back, never trust the write.** After every write the fan is re-read and the
-  result line reports what the hardware did: `Left Fan → 2400 RPM (manual)`, or
-  `Left Fan did not stick — reads 2317 RPM AUTO` when the system reclaimed the fan.
-  The setpoint is judged with macfan's 25 RPM tolerance; `Ac` is never used to judge,
-  because the impeller ramps far slower than one poll.
-- **The thermal manager must be released, but only when it refuses.** On M3/M4 the
-  fans sit in `F0Md = 3` (`SYSTEM`) and are turned fully off while the machine is
-  cool, which is why `Ac` reads 0 RPM at idle. Manual mode is then rejected with SMC
-  `0x82`. The sequence, after macfan: try `F0Md = 1` directly (that is all M1, and
-  most M3/M4, need); only on `0x82` write `Ftst = 1`, wait 3 s, then retry the mode
-  write every 100 ms up to 60 times. Only `0x82` is retried; any other error is
-  reported at once. Going back to auto writes `F0Md = 0` **and** clears the setpoint
-  (`F0Tg = 0`, best effort), because the firmware keeps a fan manual while a target
-  is still dialled in — the same trap macfan dodges in `fan_to_auto`, with the same
-  ten retries 50 ms apart. `Ftst` is
-  released as soon as no fan reads `MANUAL` any more.
-- **Writes never block the render** (`src/control.rs`). Every fan write is a job on
-  a worker thread with its own SMC connection; the panel sends and keeps drawing,
-  then drains the reply at the top of the loop. The unlock therefore costs its 3 s
-  plus up to 6 s of retries **in the worker**, and the keys stay live throughout.
-  Same split as macfan, without its `Desired` state machine: the reply carries the
-  fan as re-read from the hardware, which is the only state we trust.
-- The exit path is the exception: `Drop` joins the worker first (so the restore is
-  the last thing touching the fans), then restores auto synchronously.
-- **`Ftst` is one byte.** Measured on an M4 Pro: `Ftst` exists as `ui8`, size 1. It
-  is written as one byte. mactop pushes it as a 4-byte float, the write fails, and
-  its source concludes the key is absent on Apple Silicon
-  (`sources/mactop/internal/app/ioreport.m:2589`) — that conclusion is wrong.
-- **Write with the type the key declares.** `encode_num` covers `flt `, `fpe2`,
-  `ui8 ` and `ui16`, the same set `smc.rs` already decoded. Measured keys on an M4
-  Pro: `F0Tg` is `flt ` size 4, `F0Md` is `ui8 ` size 1.
-- **One owner for the restore.** The root helper owns `Ftst` and hands it back on
-  every exit except an explicit keep, not only on the restore path. `drop`
-  announces the keep with `K`; after that the helper releases the manager. Any other
-  way out — `Q`, EOF when the TUI dies, a panic — releases it, because a held `Ftst`
-  with nobody asserting a target is the state that makes the fans hunt up and down
-  while the safety loop chases the temperature. `FanTelemetry::drop` writes every fan
-  back to auto when this process made it manual (`touched`) and `Q` did not ask to
-  keep, so a manual mode set by another fan app is not stomped.
-- **Re-assert every 2 s, like macfan.** The helper remembers `Desired::{Untouched,
-  Auto, Manual(rpm)}` per fan and, on each idle timeout, puts back what the system
-  reclaimed: a manual fan that fell back is re-engaged at the remembered setpoint, an
-  auto fan that came back manual is released. A fan never written stays
-  `Untouched` and is not touched. Without this pass macOS silently takes a fan back
-  and the target sits in `F0Tg` doing nothing.
-
-`Q` (keep) deliberately leaves `Ftst` held and the target dialled in, exactly as
-macfan does. Nothing is asserting it after the process exits, so the recovery is the
-same as for any stuck state:
-
-```sh
-sudo komodomon --fan-auto
-```
-
-CLI: `--fan-auto` is the recovery path and needs root:
-
-```sh
-komodomon --fan-status        # read-only JSON, no sudo
-sudo komodomon --fan-auto     # every fan back to automatic
-```
-
-Headless `--fan-set` stays out of v1: it cannot honour restore-on-exit.
-
-The dangerous state must be obvious in text, not only color.
-
 ### Responsive behavior
 
 - Wide terminal: two-column overview.
@@ -329,7 +183,7 @@ The dangerous state must be obvious in text, not only color.
 ```text
 komodomon/
 ├── src/
-│   ├── main.rs              # CLI: --fan-status, --fan-auto, interval
+│   ├── main.rs              # CLI: --fan-status, interval
 │   ├── app.rs               # AppState, key/mouse handling, 9 views, FOCUS_TABS
 │   ├── ui.rs                # overview grid, hit-testing, all detail views
 │   ├── components.rs        # panel/stat/gauge/history widgets
@@ -337,7 +191,7 @@ komodomon/
 │   ├── metrics.rs           # macmon worker thread + history buffers
 │   ├── smc.rs               # AppleSMC key iteration/read (read-only)
 │   ├── fans.rs              # FanTelemetry: fans + SMC temps + RPM history
-│   ├── fan.rs               # Fan model, modes, limits, root-only write path
+│   ├── fan.rs               # Fan model, modes, limits (read-only)
 │   ├── temps.rs             # SMC `T*` sensor scan: count, avg, hottest
 │   ├── apple_mem.rs         # Activity Monitor-style memory math
 │   ├── processes.rs         # process list, sort, filter, selection
@@ -404,7 +258,7 @@ Reference data path from `mactop`: SMC + IOReport + IOKit + Mach `host_processor
 
 ### Take for v1
 
-- Fan CLI shape (`fan_cli.go:35-248`): `--fan-status` JSON without root, target-spec parsing `RPM|pct|min|max` with validate-all-before-write and clamp to `F0Mn–F0Mx`, 25 RPM read-back tolerance, idempotent `--fan-auto` on fanless. Maps to `main.rs` + `fans.rs`. Do not take headless `--fan-set` leave-pinned-after-exit as default behavior.
+- Fan read shape (`fan_cli.go:35-248`): `--fan-status` JSON without root. Maps to `main.rs` + `fans.rs`. The write half of that CLI is deliberately not ported.
 - Memory pressure via `kern.memorystatus_vm_pressure_level` 1/2/4 + approx history (`memory_pressure.go:7-106`). Maps to memory panel.
 - Full SMC temp enumeration + avg/hottest with labels. Maps to `temps.rs`.
 - Battery via `IOPSCopyPowerSourcesInfo` / `AppleSmartBattery` (`power_source.go:27-167`). Maps to metrics.
@@ -415,24 +269,24 @@ Reference data path from `mactop`: SMC + IOReport + IOKit + Mach `host_processor
 
 - Headless `--headless --count --format --pretty`, Prometheus exporter, menubar/overlay, Thunderbolt/RDMA tree, 22 layouts, persistent themes, i18n. Keep v1 TUI-only and read-only by default.
 
-Rust mapping: IOReport/SMC reads -> `metrics.rs`/`temps.rs`; fan CLI flags (`--fan-auto`, `--fan-status`) -> `main.rs` + `fans.rs`; headless `--fan-set` / prometheus -> future, not v1 default.
+Rust mapping: IOReport/SMC reads -> `metrics.rs`/`temps.rs`; read-only `--fan-status` -> `main.rs` + `fans.rs`. Fan writes are out of scope.
 
-## Decision: fan control baseline (best option)
+## Decision: no fan control
 
-Baseline is `macfan`, not `mactop`. `mactop` alone is not safe enough for this project.
+Fan writes were implemented and then removed. Keeping them was the wrong trade:
 
-- Why `macfan`: dedicated control thread outside render loop (`sources/macfan/src/control.rs:50-121`), `Drop` restore on all paths except explicit keep (`control.rs:115-121`, `app.rs:98-150`), M3/M4 `Ftst` unlock with 3s wait + 300x100ms retry (`control.rs:220-254`), sleep/wake re-assert (`control.rs:283-326`), eager dirty tracking + conservative `Ftst` release (`control.rs:268-281,328-341`), clamp to `F0Mn–F0Mx` (`control.rs:187`, `fan.rs:140`), interruptible quit, `q` restore vs `Q` keep (`ui.rs:268-277`, `main.rs:111-120`).
-- Fan-control baseline: use `macfan` safety behavior. Use `mactop` as a feature and hardware-behavior reference, but do not copy its less-safe control paths without adding the same restoration, retry, and read-back guarantees.
-- v1 scope: TUI manual control + `q` restore / `Q` keep with confirm + `a` all-auto. CLI: `--fan-status` (read-only, no root) and `--fan-auto` (recovery, requires root). No headless `--fan-set` in v1 because it cannot honor restore-on-exit.
+- A held `Ftst` (force-test mode) with no process asserting a target leaves the fans
+  to the firmware's safety loop, which reads as the fans hunting up and down.
+- Recovering from that state is not reliable: the thermal manager rejects mode writes
+  with SMC `0x82`, so the tool that caused the state may be unable to undo it.
+- Watching the fans is cheap and safe. Changing them is a different product with a
+  different failure mode, and it does not belong in a monitor.
 
-```bash
-komodomon --fan-status   # read-only, no sudo
-sudo komodomon --fan-auto
-```
+`sources/macfan` stays as the reference for *reading* fans.
 
 ## Non-goals for v1
 
-- No automatic fan curve or temperature-based control.
+- No fan writes of any kind: no manual targets, no curves, no `--fan-set`.
 - No background daemon.
 - No kernel extension.
 - No write access during normal read-only monitoring.
@@ -441,16 +295,9 @@ sudo komodomon --fan-auto
 
 ## Validation requirements
 
-Before enabling fan writes on a new machine:
-
-1. Confirm the machine has physical fans.
-2. Run `komodomon --fan-status` without `sudo`.
-3. Verify fan count, names, RPM, and hardware limits.
-4. Test `--fan-auto`.
-5. Test manual mode at the lowest safe target.
-6. Verify read-back after every write.
-7. Test normal quit, Ctrl-C, panic cleanup, and sleep/wake recovery.
-8. Document the tested model and macOS version.
+1. `komodomon --fan-status` without `sudo` reports fan count, names, RPM, limits, and mode.
+2. A fan held manual by another tool shows `MANUAL`; nothing here changes it.
+3. `cargo check` is warning-free and `cargo test` passes.
 
 ## Merge strategy
 

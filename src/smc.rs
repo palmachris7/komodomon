@@ -31,20 +31,10 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     static mach_task_self_: MachPort;
-    #[allow(dead_code)]
-    fn geteuid() -> u32;
-}
-
-// ponytail: Phase 4 write path, kept read-only until the sudo/confirm backend lands.
-#[allow(dead_code)]
-pub fn is_root() -> bool {
-    unsafe { geteuid() == 0 }
 }
 
 const KERNEL_INDEX_SMC: u32 = 2;
 const CMD_READ_BYTES: u8 = 5;
-#[allow(dead_code)]
-const CMD_WRITE_BYTES: u8 = 6;
 const CMD_READ_INDEX: u8 = 8;
 const CMD_READ_KEYINFO: u8 = 9;
 const RESULT_KEY_NOT_FOUND: u8 = 0x84;
@@ -293,27 +283,6 @@ impl Smc {
             size: info.size,
             bytes: out.bytes,
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn write(&self, key: &str, data: &[u8]) -> Result<(), SmcError> {
-        let k = fourcc(key)?;
-        let info = self.key_info(k)?;
-        if info.size as usize != data.len() || data.len() > 32 {
-            return Err(SmcError::BadData);
-        }
-        let mut input = SmcKeyData {
-            key: k,
-            key_info: SmcKeyInfoData {
-                data_size: info.size,
-                ..Default::default()
-            },
-            data8: CMD_WRITE_BYTES,
-            ..Default::default()
-        };
-        input.bytes[..data.len()].copy_from_slice(data);
-        self.call(&input)?;
-        Ok(())
     }
 
     pub fn key_count(&self) -> Result<u32, SmcError> {

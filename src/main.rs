@@ -1,8 +1,6 @@
 mod app;
 mod apple_mem;
 mod components;
-mod control;
-mod daemon;
 mod fan;
 mod fans;
 mod metrics;
@@ -29,44 +27,11 @@ struct Cli {
     /// Read-only fan status as JSON and exit (no sudo)
     #[arg(long)]
     fan_status: bool,
-    /// Restore all fans to automatic control and exit (requires sudo)
-    #[arg(long)]
-    fan_auto: bool,
-    /// Internal: root-side fan writer, spawned by the TUI after authorization
-    #[arg(long, hide = true)]
-    fan_daemon: bool,
-}
-
-/// Give the terminal back to the normal screen so an external program (sudo, and
-/// whatever PAM uses for Touch ID) can read and print like a person expects.
-pub fn terminal_suspend() -> io::Result<()> {
-    crossterm::terminal::disable_raw_mode()?;
-    crossterm::execute!(
-        io::stdout(),
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        crossterm::cursor::Show
-    )
-}
-
-/// Take it back, exactly as `main` set it up.
-pub fn terminal_resume() -> io::Result<()> {
-    crossterm::terminal::enable_raw_mode()?;
-    crossterm::execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
 }
 
 fn main() -> io::Result<()> {
     let cli = Cli::parse();
 
-    if cli.fan_daemon {
-        if !smc::is_root() {
-            eprintln!("komodomon --fan-daemon: requires root");
-            std::process::exit(1);
-        }
-        return daemon::run();
-    }
-
-    // v1 CLI scope: status (read-only) + auto (recovery). No headless --fan-set.
     if cli.fan_status {
         let t = fans::FanTelemetry::new();
         if !t.available {
@@ -87,26 +52,6 @@ fn main() -> io::Result<()> {
         println!("{out}");
         return Ok(());
     }
-    if cli.fan_auto {
-        if !smc::is_root() {
-            eprintln!("komodomon --fan-auto: requires sudo (fan writes are root-only)");
-            std::process::exit(1);
-        }
-        let mut t = fans::FanTelemetry::new();
-        if !t.available {
-            eprintln!("komodomon --fan-auto: AppleSMC unavailable");
-            std::process::exit(1);
-        }
-        match t.set_all_auto() {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("komodomon --fan-auto failed: {e}");
-                std::process::exit(1);
-            }
-        }
-        return Ok(());
-    }
-
     let soc = match macmon::SocInfo::new() {
         Ok(s) => s,
         Err(e) => {

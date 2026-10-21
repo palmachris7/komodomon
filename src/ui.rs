@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use ratatui::widgets::{Block, Paragraph, Widget};
 
 use crate::app::{AppState, TAB_LABELS, TABS};
 use crate::components::{self, GaugeKind, HistoryKind};
@@ -215,26 +215,17 @@ fn draw_fan_chart(f: &mut Frame, area: Rect, fans: &[crate::fan::Fan], hist: &[V
 /// One fan as macfan draws it: border thickens for the selected fan, the bar spans
 /// the firmware band `min..max` so an idle fan reads as empty and full blast as
 /// full, and the window's net move is kept from the old summary line.
-fn fan_box(f: &mut Frame, area: Rect, fan: &Fan, sel: bool, linked: bool, hist: &[f32]) {
+fn fan_box(f: &mut Frame, area: Rect, fan: &Fan, hist: &[f32]) {
     if area.width < 24 || area.height < 4 {
         return;
     }
     let mode = crate::fans::FanTelemetry::mode_str(fan);
     let manual = mode == "MANUAL";
     let block = Block::bordered()
-        .border_type(if sel { BorderType::Thick } else { BorderType::Plain })
-        .border_style(Style::new().fg(if sel { ACCENT } else { BORDER_NORMAL }))
+        .border_style(Style::new().fg(BORDER_NORMAL))
         .title(Line::from(vec![
-            Span::styled(
-                format!("{} {}", if sel { "▶" } else { " " }, fan.name),
-                Style::new().fg(if sel { ACCENT } else { BRIGHT }).bold(),
-            ),
-            Span::styled(format!("  {mode} "), Style::new().fg(if manual { WARM } else { DIM })),
-            if sel && linked {
-                Span::styled("  linked", Style::new().fg(DIM).italic())
-            } else {
-                Span::raw("")
-            },
+            Span::styled(format!(" {} ", fan.name), Style::new().fg(BRIGHT).bold()),
+            Span::styled(format!(" {mode} "), Style::new().fg(if manual { WARM } else { DIM })),
         ]));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -769,16 +760,11 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             }
 
-            // One box per fan, macfan-shaped: thick border on the selected fan,
-            // the bar spans the firmware band instead of an abstract percentage.
+            // One box per fan; the bar spans the firmware band, not a percentage.
             let n = fans.len() as u16;
             let box_h = 4u16;
-            let rows = Layout::vertical([
-                Constraint::Length(box_h * n),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(v[2]);
+            let rows = Layout::vertical([Constraint::Length(box_h * n), Constraint::Min(0)])
+                .split(v[2]);
             for (i, fan) in fans.iter().enumerate() {
                 let area = Rect::new(
                     rows[0].x,
@@ -790,33 +776,9 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     break;
                 }
                 let hist = s.fans.rpm_hist.get(i).map(Vec::as_slice).unwrap_or(&[]);
-                fan_box(f, area, fan, i == s.fan_sel, s.fan_linked, hist);
+                fan_box(f, area, fan, hist);
             }
 
-            // Manual fan control. Only offered when running as root, since the
-            // SMC write path is root-only; otherwise just say so.
-            let ctl = if s.fans.ready() {
-                format!(
-                    "←→ ±100 RPM   ⇧←→ ±500   m auto/manual   f full   a all auto   space {}",
-                    if s.fan_linked { "linked" } else { "separate" },
-                )
-            } else {
-                "read-only — change a fan and macOS asks for Touch ID".to_string()
-            };
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(ctl, Style::new().fg(if s.fans.ready() { WARM } else { DIM })),
-                    Span::styled(
-                        if s.fan_msg.is_empty() {
-                            String::new()
-                        } else {
-                            format!("   — {}", s.fan_msg)
-                        },
-                        Style::new().fg(DIM),
-                    ),
-                ])),
-                Rect::new(rows[1].x, rows[1].y, rows[1].width, 1),
-            );
         }
         _ => {
             let n = s.processes.view_len();
@@ -875,7 +837,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         } else if TABS[s.tab] == "PROCESSES" {
             " j/k move  / filter  Enter CPU/MEM  Esc back  q quit".to_string()
         } else if TABS[s.tab] == "THERMALS" {
-            " ↑↓ fan   ←→ ±100   shift←→ ±500   m auto/manual   f full   a all auto   space link   Q keep   Esc back   q quit".to_string()
+            " Esc back   q quit".to_string()
         } else {
             format!(" Esc back   1-9 views   +/- {}ms   q quit", s.interval_ms)
         },

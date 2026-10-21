@@ -32,12 +32,6 @@ pub struct AppState {
     pub fans: FanTelemetry,
     pub processes: ProcessState,
     proc_tick: u64,
-    /// Fan selected in the Thermals view for manual control.
-    pub fan_sel: usize,
-    /// Linked fans move together, like macfan's space toggle.
-    pub fan_linked: bool,
-    /// Last fan-control outcome, shown under the fan table.
-    pub fan_msg: String,
     pub chip_name: String,
     pub ecpu_cores: u8,
     pub pcpu_cores: u8,
@@ -57,9 +51,6 @@ impl AppState {
             fans: FanTelemetry::new(),
             processes: ProcessState::new(),
             proc_tick: 0,
-            fan_sel: 0,
-            fan_linked: true,
-            fan_msg: String::new(),
             chip_name: String::new(),
             ecpu_cores: 0,
             pcpu_cores: 0,
@@ -72,7 +63,6 @@ impl AppState {
     pub fn run(&mut self, t: &mut DefaultTerminal) -> io::Result<()> {
         let mut last = Instant::now();
         while self.running {
-            self.apply_fan_replies();
             t.draw(|f| crate::ui::draw(f, self))?;
             let tick = Duration::from_millis(self.interval_ms);
             let timeout = tick.saturating_sub(last.elapsed());
@@ -138,60 +128,6 @@ impl AppState {
                                 self.focus = crate::ui::neighbor(self.focus, -1, 0, content_rect(size));
                             }
                         }
-                        KeyCode::Right | KeyCode::Left if TABS[self.tab] == "THERMALS" => {
-                            let dir = if matches!(k.code, KeyCode::Right) { 1.0 } else { -1.0 };
-                            let step = if k.modifiers.contains(KeyModifiers::SHIFT) {
-                                500.0
-                            } else {
-                                100.0
-                            };
-                            if !self.authorize_fans(t)? {
-                                continue;
-                            }
-                            self.fan_nudge(dir * step);
-                        }
-                        KeyCode::Char('m') if TABS[self.tab] == "THERMALS" => {
-                            let manual = self
-                                .fans
-                                .fans
-                                .get(self.fan_sel)
-                                .is_some_and(|f| f.mode == crate::fan::FanMode::Manual);
-                            if !self.authorize_fans(t)? {
-                                continue;
-                            }
-                            if manual {
-                                self.set_auto(self.fan_sel);
-                            } else {
-                                let cur = self.fans.fans[self.fan_sel].actual;
-                                self.write_target(self.fan_sel, cur);
-                            }
-                        }
-                        KeyCode::Char('f') if TABS[self.tab] == "THERMALS" => {
-                            if !self.authorize_fans(t)? {
-                                continue;
-                            }
-                            let top = self.fans.fans[self.fan_sel].max;
-                            self.fan_step(top);
-                        }
-                        KeyCode::Char(' ') if TABS[self.tab] == "THERMALS" => {
-                            self.fan_linked = !self.fan_linked;
-                            self.fan_msg = if self.fan_linked {
-                                "fans linked".into()
-                            } else {
-                                "fans separate".into()
-                            };
-                        }
-                        KeyCode::Char('Q') if TABS[self.tab] == "THERMALS" => {
-                            self.fans.keep = true;
-                            self.fan_msg = "keeping manual fan targets on exit".into();
-                        }
-                        KeyCode::Char('a') if TABS[self.tab] == "THERMALS" => {
-                            if !self.authorize_fans(t)? {
-                                continue;
-                            }
-                            self.fans.request_all_auto();
-                            self.fan_msg = "applying…".to_string();
-                        }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.interval_ms = (self.interval_ms + 500).min(10000);
                             self.collector
@@ -220,11 +156,6 @@ impl AppState {
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
-                            } else if TABS[self.tab] == "THERMALS" {
-                                let n = self.fans.fans.len();
-                                if n > 0 {
-                                    self.fan_sel = (self.fan_sel + n - 1) % n;
-                                }
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
@@ -234,11 +165,6 @@ impl AppState {
                                 }
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
-                            } else if TABS[self.tab] == "THERMALS" {
-                                let n = self.fans.fans.len();
-                                if n > 0 {
-                                    self.fan_sel = (self.fan_sel + 1) % n;
-                                }
                             }
                         }
                         KeyCode::Char('g') => {
@@ -272,89 +198,10 @@ impl AppState {
                 if want || (TABS[self.tab] == "OVERVIEW" && self.proc_tick % 2 == 0) || self.proc_tick % 5 == 0 {
                     self.processes.refresh();
                 }
-                self.fan_sel = self.fan_sel.min(self.fans.fans.len().saturating_sub(1));
                 last = Instant::now();
             }
         }
         self.collector.stop();
         Ok(())
-    }
-
-    /// Nudge the selected fan by `step`, starting from its setpoint when it is
-    /// already manual, so repeated presses climb instead of re-clamping.
-    /// Fan writes are root-only, and the TUI is not root. Ask for the privilege
-    /// only when a change is actually requested: hand the terminal to sudo so PAM
-    /// can show Touch ID (with `pam_tid`) or the password, then start the helper
-    /// and take the terminal back.
-    fn authorize_fans(&mut self, t: &mut DefaultTerminal) -> io::Result<bool> {
-        if self.fans.ready() {
-            return Ok(true);
-        }
-        if self.fans.fans.is_empty() {
-            return Ok(false);
-        }
-        crate::terminal_suspend()?;
-        // Touch ID shows a system dialog; the password fallback shows a prompt. Say
-        // which one is coming, so a still screen is not mistaken for a freeze.
-        eprintln!("komodomon: Touch ID (or password) once, to change fan speed");
-        let ok = std::process::Command::new("sudo")
-            .arg("-v")
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        crate::terminal_resume()?;
-        // The suspend/resume wrote to the screen behind the TUI's back.
-        t.clear()?;
-        if !ok {
-            self.fan_msg = crate::daemon::NOT_PRIVILEGED.to_string();
-            return Ok(false);
-        }
-        if !self.fans.connect() {
-            self.fan_msg = "fan helper did not start".to_string();
-            return Ok(false);
-        }
-        Ok(true)
-    }
-
-    /// Collect what the fan thread finished. Runs every loop turn, so a write that
-    /// took seconds to unlock still lands the moment it is done, not on the next tick.
-    fn apply_fan_replies(&mut self) {
-        if let Some(msg) = self.fans.drain().pop() {
-            self.fan_msg = msg;
-        }
-    }
-
-    fn fan_nudge(&mut self, step: f32) {
-        let Some(fan) = self.fans.fans.get(self.fan_sel) else { return };
-        let base = if fan.mode == crate::fan::FanMode::Manual {
-            fan.target
-        } else {
-            fan.actual
-        };
-        self.fan_step(base + step);
-    }
-
-    /// Linked fans move together, as in macfan.
-    fn fan_step(&mut self, rpm: f32) {
-        let targets: Vec<usize> = if self.fan_linked {
-            (0..self.fans.fans.len()).collect()
-        } else {
-            vec![self.fan_sel]
-        };
-        for i in targets {
-            self.write_target(i, rpm);
-        }
-    }
-
-    /// Queue a target. The write happens on the fan thread, so a refusal that
-    /// costs seconds of unlock no longer freezes the panel; `drain` reports back.
-    fn write_target(&mut self, index: usize, rpm: f32) {
-        self.fans.request_target(index, rpm);
-        self.fan_msg = "applying…".to_string();
-    }
-
-    fn set_auto(&mut self, index: usize) {
-        self.fans.request_auto(index);
-        self.fan_msg = "applying…".to_string();
     }
 }
