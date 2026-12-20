@@ -31,7 +31,6 @@ pub struct AppState {
     pub collector: MetricsCollector,
     pub fans: FanTelemetry,
     pub processes: ProcessState,
-    proc_tick: u64,
     pub chip_name: String,
     pub ecpu_cores: u8,
     pub pcpu_cores: u8,
@@ -48,9 +47,8 @@ impl AppState {
             focus: 0,
             interval_ms,
             collector,
-            fans: FanTelemetry::new(),
-            processes: ProcessState::new(),
-            proc_tick: 0,
+            fans: FanTelemetry::spawn(interval_ms),
+            processes: ProcessState::new(interval_ms),
             chip_name: String::new(),
             ecpu_cores: 0,
             pcpu_cores: 0,
@@ -119,24 +117,16 @@ impl AppState {
                             self.tab = 0;
                         }
                         KeyCode::Right if self.tab == 0 => {
-                            if let Ok(size) = t.size() {
-                                self.focus = crate::ui::neighbor(self.focus, 1, 0, content_rect(size));
-                            }
+                            self.focus = crate::ui::neighbor(self.focus, 1, 0);
                         }
                         KeyCode::Left if self.tab == 0 => {
-                            if let Ok(size) = t.size() {
-                                self.focus = crate::ui::neighbor(self.focus, -1, 0, content_rect(size));
-                            }
+                            self.focus = crate::ui::neighbor(self.focus, -1, 0);
                         }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
-                            self.interval_ms = (self.interval_ms + 500).min(10000);
-                            self.collector
-                                .set_sample_interval((self.interval_ms / 2).max(250) as u32);
+                            self.set_interval_ms((self.interval_ms + 500).min(10000));
                         }
                         KeyCode::Char('-') => {
-                            self.interval_ms = self.interval_ms.saturating_sub(500).max(200);
-                            self.collector
-                                .set_sample_interval((self.interval_ms / 2).max(250) as u32);
+                            self.set_interval_ms(self.interval_ms.saturating_sub(500).max(200));
                         }
                         KeyCode::Char('/') => {
                             self.tab = TABS.iter().position(|t| *t == "PROCESSES").unwrap_or(self.tab);
@@ -147,22 +137,19 @@ impl AppState {
                                 self.tab = crate::ui::FOCUS_TABS[self.focus.min(7)];
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.sort_mem = !self.processes.sort_mem;
+                                self.processes.sort_now();
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
                             if self.tab == 0 {
-                                if let Ok(size) = t.size() {
-                                    self.focus = crate::ui::neighbor(self.focus, 0, -1, content_rect(size));
-                                }
+                                self.focus = crate::ui::neighbor(self.focus, 0, -1);
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
                             if self.tab == 0 {
-                                if let Ok(size) = t.size() {
-                                    self.focus = crate::ui::neighbor(self.focus, 0, 1, content_rect(size));
-                                }
+                                self.focus = crate::ui::neighbor(self.focus, 0, 1);
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
                             }
@@ -191,17 +178,30 @@ impl AppState {
             if last.elapsed() >= tick {
                 self.collector.poll();
                 self.fans.poll();
-                // refresh_processes walks every process: expensive at 1Hz.
-                // Full rate only while watching it, background at ~1/5 rate.
-                self.proc_tick += 1;
-                let want = TABS[self.tab] == "PROCESSES";
-                if want || (TABS[self.tab] == "OVERVIEW" && self.proc_tick % 2 == 0) || self.proc_tick % 5 == 0 {
-                    self.processes.refresh();
-                }
+                self.processes.set_interval(self.proc_interval_ms());
+                self.processes.poll();
                 last = Instant::now();
             }
         }
         self.collector.stop();
+        self.fans.stop();
+        self.processes.stop();
         Ok(())
+    }
+
+    fn set_interval_ms(&mut self, ms: u64) {
+        self.interval_ms = ms;
+        self.collector
+            .set_sample_interval((ms / 2).max(250) as u32);
+        self.fans.set_interval(ms);
+        self.processes.set_interval(self.proc_interval_ms());
+    }
+
+    fn proc_interval_ms(&self) -> u64 {
+        match TABS[self.tab] {
+            "PROCESSES" => self.interval_ms.max(500),
+            "OVERVIEW" => (self.interval_ms * 2).max(1000),
+            _ => (self.interval_ms * 5).max(2500),
+        }
     }
 }

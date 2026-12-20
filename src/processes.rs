@@ -1,4 +1,9 @@
 // Phase 5: process list (htop format). No kill yet — list/filter/sort first.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Clone)]
@@ -10,53 +15,94 @@ pub struct ProcInfo {
 }
 
 pub struct ProcessState {
-    sys: System,
     pub procs: Vec<ProcInfo>,
     pub selected: usize,
+    pub scroll: Cell<usize>,
     pub filter: String,
     pub filter_mode: bool,
     pub sort_mem: bool,
-    first: bool,
+    rx: mpsc::Receiver<Vec<ProcInfo>>,
+    running: Arc<AtomicBool>,
+    interval_ms: Arc<AtomicU64>,
 }
 
 impl ProcessState {
-    pub fn new() -> Self {
+    pub fn new(interval_ms: u64) -> Self {
+        let running = Arc::new(AtomicBool::new(true));
+        let rc = running.clone();
+        let interval = Arc::new(AtomicU64::new(interval_ms.max(500)));
+        let ic = interval.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut sys = System::new();
+            // First refresh establishes CPU baselines (deltas read 0); subsequent ticks show real %.
+            sys.refresh_processes(ProcessesToUpdate::All, true);
+            while rc.load(Ordering::Relaxed) {
+                let sleep_ms = ic.load(Ordering::Relaxed).max(500);
+                let mut waited = 0u64;
+                while waited < sleep_ms && rc.load(Ordering::Relaxed) {
+                    let step = (sleep_ms - waited).min(100);
+                    thread::sleep(Duration::from_millis(step));
+                    waited += step;
+                }
+                if !rc.load(Ordering::Relaxed) {
+                    break;
+                }
+                sys.refresh_processes(ProcessesToUpdate::All, true);
+                let v: Vec<ProcInfo> = sys
+                    .processes()
+                    .iter()
+                    .map(|(pid, p)| ProcInfo {
+                        pid: pid.as_u32(),
+                        name: p.name().to_string_lossy().into_owned(),
+                        cpu: p.cpu_usage(),
+                        mem_bytes: p.memory(),
+                    })
+                    .collect();
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
-            sys: System::new(),
             procs: Vec::new(),
             selected: 0,
+            scroll: Cell::new(0),
             filter: String::new(),
             filter_mode: false,
             sort_mem: false,
-            first: true,
+            rx,
+            running,
+            interval_ms: interval,
         }
     }
 
-    pub fn refresh(&mut self) {
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
-        // First refresh establishes CPU baselines (deltas read 0); second tick shows real %.
-        if self.first {
-            self.first = false;
-            return;
-        }
-        let mut v: Vec<ProcInfo> = self
-            .sys
-            .processes()
-            .iter()
-            .map(|(pid, p)| ProcInfo {
-                pid: pid.as_u32(),
-                name: p.name().to_string_lossy().into_owned(),
-                cpu: p.cpu_usage(),
-                mem_bytes: p.memory(),
-            })
-            .collect();
+    pub fn set_interval(&self, ms: u64) {
+        self.interval_ms.store(ms.max(500), Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    pub fn sort_now(&mut self) {
         if self.sort_mem {
-            v.sort_by_key(|p| std::cmp::Reverse(p.mem_bytes));
+            self.procs.sort_by_key(|p| std::cmp::Reverse(p.mem_bytes));
         } else {
-            v.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+            self.procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
         }
-        self.procs = v;
-        self.selected = self.selected.min(self.view_len().saturating_sub(1));
+    }
+
+    pub fn poll(&mut self) {
+        let mut latest = None;
+        while let Ok(v) = self.rx.try_recv() {
+            latest = Some(v);
+        }
+        if let Some(v) = latest {
+            self.procs = v;
+            self.sort_now();
+            self.selected = self.selected.min(self.view_len().saturating_sub(1));
+        }
     }
 
     pub fn view(&self) -> Vec<&ProcInfo> {

@@ -223,26 +223,18 @@ to link fans are still future work: no SMC write path exists in v1.
 ## Data architecture
 
 ```text
-macmon / powermetrics / AppleSMC
-                    ↓
-             background workers
-                    ↓
-             typed application state
-                    ↓
-                 Ratatui UI
+macmon / AppleSMC
+         ↓
+  background workers
+         ↓
+  typed application state
+         ↓
+      Ratatui UI
 ```
 
-Fan control commands should use a dedicated channel:
-
-```rust
-enum FanCommand {
-    SetTarget { fan: usize, rpm: f32 },
-    SetManual { fan: usize },
-    SetAuto { fan: usize },
-    SetAllAuto,
-    RestoreOnExit,
-}
-```
+All telemetry (metrics, SMC fans/temps, and process list) runs on background
+worker threads and communicates with the UI thread via `mpsc` channels. No SMC
+write path exists in v1.
 
 ## Source projects
 
@@ -303,16 +295,12 @@ Fan writes were implemented and then removed. Keeping them was the wrong trade:
 
 1. Build the copied `basitop` source unchanged.
 2. Build the copied `macfan` source unchanged.
-3. Extract SMC, fan, control, and temperature modules.
+3. Extract read-only SMC, fan, and temperature modules.
 4. Add fan telemetry to the `basitop` application state.
-5. Add a read-only fan panel.
-6. Add the explicit fan-control menu.
-7. Add cleanup and recovery tests.
-8. Test read-only mode on supported and fanless Macs.
-9. Test manual control only on known supported hardware.
-10. Add documentation for hardware limitations and recovery.
-11. Keep `basitop`, `macfan`, and any optional `mactop` reference attribution and licenses.
-12. Do not claim unconditional restoration after `SIGKILL`, power loss, kernel panic, or SMC failure.
+5. Add a read-only fan view folded into Thermals.
+6. Test read-only mode on supported and fanless Macs.
+7. Add documentation for hardware limitations and sensor behavior.
+8. Keep `basitop`, `macfan`, and any optional `mactop` reference attribution and licenses.
 
 ## Positioning
 

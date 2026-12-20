@@ -1,5 +1,6 @@
 use crate::smc::Smc;
 
+#[derive(Clone)]
 pub struct Temps {
     keys: Vec<String>,
     pub avg: f32,

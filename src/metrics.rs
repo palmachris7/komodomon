@@ -4,6 +4,7 @@ use macmon::Metrics;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::{Duration, Instant};
 use sysinfo::System;
 
 #[derive(Clone)]
@@ -68,6 +69,8 @@ pub struct MetricsHistory {
     pub total_power: RingBuffer<f32>,
     pub ram_pct: RingBuffer<f32>,
     pub app_pct: RingBuffer<f32>,
+    pub wired_pct: RingBuffer<f32>,
+    pub comp_pct: RingBuffer<f32>,
     pub memory_pressure: RingBuffer<f32>,
     pub cpu_temp: RingBuffer<f32>,
     pub gpu_temp: RingBuffer<f32>,
@@ -96,6 +99,8 @@ impl MetricsHistory {
             total_power: RingBuffer::new(cap),
             ram_pct: RingBuffer::new(cap),
             app_pct: RingBuffer::new(cap),
+            wired_pct: RingBuffer::new(cap),
+            comp_pct: RingBuffer::new(cap),
             memory_pressure: RingBuffer::new(cap),
             cpu_temp: RingBuffer::new(cap),
             gpu_temp: RingBuffer::new(cap),
@@ -120,7 +125,15 @@ impl MetricsHistory {
         self.cpu_power.push(m.cpu_power);
         self.gpu_power.push(m.gpu_power);
         self.ane_power.push(m.ane_power);
-        self.total_power.push(m.all_power);
+        // When macOS leaves IOReport CPU Energy dormant (common on M4 without
+        // sudo powermetrics), `all_power` only reflects GPU/ANE. Fall back to
+        // SMC `sys_power` (`PSTR`) so Overview & charts stay realistic.
+        let total_p = if m.cpu_power <= 0.001 && m.sys_power > m.all_power {
+            m.sys_power
+        } else {
+            m.all_power
+        };
+        self.total_power.push(total_p);
         let ram = match &s.mem {
             Some(a) => a.used_pct(),
             None if m.memory.ram_total > 0 => {
@@ -129,12 +142,17 @@ impl MetricsHistory {
             None => 0.0,
         };
         self.ram_pct.push(ram);
-        // Chart tracks App only (the moving part); gauge tracks Used total.
-        let app = match &s.mem {
-            Some(a) if a.total > 0 => a.app as f32 / a.total as f32 * 100.0,
-            _ => ram,
+        let (app, wired, comp) = match &s.mem {
+            Some(a) if a.total > 0 => (
+                a.app as f32 / a.total as f32 * 100.0,
+                a.wired as f32 / a.total as f32 * 100.0,
+                a.compressed as f32 / a.total as f32 * 100.0,
+            ),
+            _ => (ram, 0.0, 0.0),
         };
         self.app_pct.push(app);
+        self.wired_pct.push(wired);
+        self.comp_pct.push(comp);
         let pressure = s.mem.as_ref().map(|a| a.pressure_level()).unwrap_or(0.0);
         self.memory_pressure.push(pressure);
         self.cpu_temp.push(m.temp.cpu_temp_avg);
@@ -191,26 +209,42 @@ impl MetricsCollector {
             sys.refresh_cpu_usage();
             let mut nets = sysinfo::Networks::new_with_refreshed_list();
             let mut disks = sysinfo::Disks::new_with_refreshed_list();
+            thread::sleep(Duration::from_millis(200));
+            // Establish clean baselines right before the sampling loop so the
+            // first tick's network/disk rates match the real elapsed interval.
+            sys.refresh_cpu_usage();
+            nets.refresh(true);
             let mut prev_rx: u64 = nets.values().map(|d| d.total_received()).sum();
             let mut prev_tx: u64 = nets.values().map(|d| d.total_transmitted()).sum();
-            thread::sleep(std::time::Duration::from_millis(200));
+            disks.refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_io_usage());
+            let mut prev_t = Instant::now();
             while rc.load(Ordering::Relaxed) {
                 let dur = ic.load(Ordering::Relaxed).max(250);
                 match sampler.get_metrics(dur) {
                     Ok(m) => {
+                        let now = Instant::now();
+                        let secs = now.duration_since(prev_t).as_secs_f64().max(0.05);
+                        prev_t = now;
                         sys.refresh_cpu_usage();
                         let per_core =
                             sys.cpus().iter().map(|c| c.cpu_usage()).collect();
                         nets.refresh(true);
                         let cur_rx: u64 = nets.values().map(|d| d.total_received()).sum();
                         let cur_tx: u64 = nets.values().map(|d| d.total_transmitted()).sum();
-                        let secs = dur.max(1) as f64 / 1000.0;
                         let rx_bps = cur_rx.saturating_sub(prev_rx) as f64 / secs;
                         let tx_bps = cur_tx.saturating_sub(prev_tx) as f64 / secs;
                         prev_rx = cur_rx;
                         prev_tx = cur_tx;
                         disks.refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_io_usage());
+                        // APFS on macOS mounts `/` and `/System/Volumes/Data` as separate
+                        // entries for the same physical disk; deduplicate by (name, size).
+                        let mut seen_disks: Vec<(&std::ffi::OsStr, u64)> = Vec::new();
                         let (disk_read_bps, disk_write_bps) = disks.iter().fold((0.0, 0.0), |(read, write), disk| {
+                            let key = (disk.name(), disk.total_space());
+                            if seen_disks.contains(&key) {
+                                return (read, write);
+                            }
+                            seen_disks.push(key);
                             let usage = disk.usage();
                             (read + usage.read_bytes as f64 / secs, write + usage.written_bytes as f64 / secs)
                         });
