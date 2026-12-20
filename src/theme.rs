@@ -145,10 +145,9 @@ impl GradientPalette {
     }
 }
 
-// Predefined Nord-inspired palettes
-
-/// Nord Frost -> Aurora: Blue -> Teal -> Green -> Yellow -> Red (utilization)
-pub fn cpu_palette() -> GradientPalette {
+// Unified Nord gradient shared by all charts:
+// blue (low) -> teal -> green -> yellow -> orange -> red (high).
+pub fn nord_gradient() -> GradientPalette {
     GradientPalette::new(vec![
         (0.0, Hsl::new(210.0, 0.34, 0.63)),  // nord9  #81A1C1
         (0.3, Hsl::new(179.0, 0.25, 0.65)),  // nord7  #8FBCBB
@@ -159,33 +158,18 @@ pub fn cpu_palette() -> GradientPalette {
     ])
 }
 
-/// Nord Frost/Aurora: Teal -> Green -> Yellow -> Red (power)
+pub fn cpu_palette() -> GradientPalette {
+    nord_gradient()
+}
+
 pub fn power_palette() -> GradientPalette {
-    GradientPalette::new(vec![
-        (0.0, Hsl::new(179.0, 0.25, 0.65)),  // nord7  #8FBCBB
-        (0.4, Hsl::new(92.0, 0.28, 0.65)),   // nord14 #A3BE8C
-        (0.7, Hsl::new(40.0, 0.70, 0.73)),   // nord13 #EBCB8B
-        (1.0, Hsl::new(354.0, 0.42, 0.56)),  // nord11 #BF616A
-    ])
+    nord_gradient()
 }
 
-/// Nord Frost: calm blue -> cyan -> teal (network/disk throughput, never alarming)
 pub fn io_palette() -> GradientPalette {
-    GradientPalette::new(vec![
-        (0.0, Hsl::new(213.0, 0.32, 0.52)),  // nord10 #5E81AC
-        (0.45, Hsl::new(210.0, 0.34, 0.63)), // nord9  #81A1C1
-        (0.8, Hsl::new(193.0, 0.43, 0.67)),  // nord8  #88C0D0
-        (1.0, Hsl::new(179.0, 0.25, 0.65)),  // nord7  #8FBCBB
-    ])
+    nord_gradient()
 }
 
-/// Nord Frost -> Aurora: Blue -> Cyan -> Yellow -> Orange -> Red (temperature)
 pub fn temp_palette() -> GradientPalette {
-    GradientPalette::new(vec![
-        (0.0, Hsl::new(210.0, 0.34, 0.63)),  // nord9  #81A1C1
-        (0.35, Hsl::new(193.0, 0.43, 0.67)), // nord8  #88C0D0
-        (0.6, Hsl::new(40.0, 0.70, 0.73)),   // nord13 #EBCB8B
-        (0.8, Hsl::new(14.0, 0.50, 0.63)),   // nord12 #D08770
-        (1.0, Hsl::new(354.0, 0.42, 0.56)),  // nord11 #BF616A
-    ])
+    nord_gradient()
 }

@@ -69,8 +69,6 @@ pub struct MetricsHistory {
     pub total_power: RingBuffer<f32>,
     pub ram_pct: RingBuffer<f32>,
     pub app_pct: RingBuffer<f32>,
-    pub wired_pct: RingBuffer<f32>,
-    pub comp_pct: RingBuffer<f32>,
     pub memory_pressure: RingBuffer<f32>,
     pub cpu_temp: RingBuffer<f32>,
     pub gpu_temp: RingBuffer<f32>,
@@ -99,8 +97,6 @@ impl MetricsHistory {
             total_power: RingBuffer::new(cap),
             ram_pct: RingBuffer::new(cap),
             app_pct: RingBuffer::new(cap),
-            wired_pct: RingBuffer::new(cap),
-            comp_pct: RingBuffer::new(cap),
             memory_pressure: RingBuffer::new(cap),
             cpu_temp: RingBuffer::new(cap),
             gpu_temp: RingBuffer::new(cap),
@@ -142,17 +138,11 @@ impl MetricsHistory {
             None => 0.0,
         };
         self.ram_pct.push(ram);
-        let (app, wired, comp) = match &s.mem {
-            Some(a) if a.total > 0 => (
-                a.app as f32 / a.total as f32 * 100.0,
-                a.wired as f32 / a.total as f32 * 100.0,
-                a.compressed as f32 / a.total as f32 * 100.0,
-            ),
-            _ => (ram, 0.0, 0.0),
+        let app = match &s.mem {
+            Some(a) if a.total > 0 => a.app as f32 / a.total as f32 * 100.0,
+            _ => ram,
         };
         self.app_pct.push(app);
-        self.wired_pct.push(wired);
-        self.comp_pct.push(comp);
         let pressure = s.mem.as_ref().map(|a| a.pressure_level()).unwrap_or(0.0);
         self.memory_pressure.push(pressure);
         self.cpu_temp.push(m.temp.cpu_temp_avg);

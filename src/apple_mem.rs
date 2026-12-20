@@ -30,12 +30,25 @@ impl AppleMem {
         }
     }
 
+    /// Continuous Apple Activity Monitor-style memory pressure (0..100).
+    /// macOS's `kern.memorystatus_vm_pressure_level` only reports 3 discrete
+    /// buckets (1 Normal, 2 Warning, 4 Critical), so we combine used,
+    /// compressed and swap ratios within each bucket for a live curve.
     pub fn pressure_level(&self) -> f32 {
+        let total = self.total.max(1) as f32;
+        let used_r = (self.used as f32 / total).clamp(0.0, 1.0);
+        let comp_r = (self.compressed as f32 / total).clamp(0.0, 1.0);
+        let swap_r = if self.swap_total > 0 {
+            (self.swap_used as f32 / self.swap_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw = ((used_r * 0.65) + (comp_r * 0.55) + (swap_r * 0.25)) * 100.0;
         match self.pressure {
-            4 => 100.0,
-            2 => 50.0,
-            1 => 0.0,
-            _ => 0.0,
+            4 => raw.clamp(80.0, 100.0),
+            2 => raw.clamp(55.0, 79.0),
+            1 => raw.clamp(5.0, 54.0),
+            _ => raw.clamp(0.0, 100.0),
         }
     }
 

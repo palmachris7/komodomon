@@ -16,9 +16,10 @@ pub const TABS: [&str; 9] = [
 pub const TAB_LABELS: [&str; 9] =
     ["Overview", "CPU", "GPU", "Mem", "Power", "Net", "Disk", "Thermals", "Processes"];
 
-/// Inner content area: 1-row breadcrumb above, 1-row footer below.
-fn content_rect(size: ratatui::layout::Size) -> Rect {
-    Rect::new(0, 1, size.width, size.height.saturating_sub(2))
+/// Inner content area: Overview starts at row 0; detail views keep a 1-row breadcrumb.
+fn content_rect(size: ratatui::layout::Size, tab: usize) -> Rect {
+    let top = if tab == 0 { 0 } else { 1 };
+    Rect::new(0, top, size.width, size.height.saturating_sub(top + 1))
 }
 
 pub struct AppState {
@@ -69,9 +70,10 @@ impl AppState {
                     if let Event::Mouse(mouse) = event {
                         if matches!(mouse.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
                             let size = t.size()?;
-                            let content = content_rect(size);
+                            let content = content_rect(size, self.tab);
                             if self.tab == 0 {
-                                if let Some(cell) = crate::ui::focus_at(mouse.column, mouse.row, content) {
+                                let show_gpu = crate::ui::gpu_active(self);
+                                if let Some(cell) = crate::ui::focus_at(mouse.column, mouse.row, content, show_gpu) {
                                     self.focus = cell;
                                     self.tab = crate::ui::FOCUS_TABS[cell];
                                 }
@@ -117,10 +119,12 @@ impl AppState {
                             self.tab = 0;
                         }
                         KeyCode::Right if self.tab == 0 => {
-                            self.focus = crate::ui::neighbor(self.focus, 1, 0);
+                            let show_gpu = crate::ui::gpu_active(self);
+                            self.focus = crate::ui::neighbor(self.focus, 1, 0, show_gpu);
                         }
                         KeyCode::Left if self.tab == 0 => {
-                            self.focus = crate::ui::neighbor(self.focus, -1, 0);
+                            let show_gpu = crate::ui::gpu_active(self);
+                            self.focus = crate::ui::neighbor(self.focus, -1, 0, show_gpu);
                         }
                         KeyCode::Char('+') | KeyCode::Char('=') => {
                             self.set_interval_ms((self.interval_ms + 500).min(10000));
@@ -134,7 +138,7 @@ impl AppState {
                         }
                         KeyCode::Enter => {
                             if self.tab == 0 {
-                                self.tab = crate::ui::FOCUS_TABS[self.focus.min(7)];
+                                self.tab = crate::ui::FOCUS_TABS[self.focus.min(crate::ui::FOCUS_TABS.len() - 1)];
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.sort_mem = !self.processes.sort_mem;
                                 self.processes.sort_now();
@@ -142,14 +146,16 @@ impl AppState {
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
                             if self.tab == 0 {
-                                self.focus = crate::ui::neighbor(self.focus, 0, -1);
+                                let show_gpu = crate::ui::gpu_active(self);
+                                self.focus = crate::ui::neighbor(self.focus, 0, -1, show_gpu);
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(-1);
                             }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
                             if self.tab == 0 {
-                                self.focus = crate::ui::neighbor(self.focus, 0, 1);
+                                let show_gpu = crate::ui::gpu_active(self);
+                                self.focus = crate::ui::neighbor(self.focus, 0, 1, show_gpu);
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
                             }

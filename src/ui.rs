@@ -9,20 +9,50 @@ use crate::components::{self, HistoryKind};
 use crate::fan::Fan;
 use crate::theme::{BORDER_NORMAL, BRIGHT, DIM, WARM, temp_color, usage_color};
 
+/// Threshold (%) above which the GPU card appears dynamically in Overview.
+/// Set high enough to ignore brief macOS WindowServer/UI spikes.
+const GPU_ACTIVE_PCT: f32 = 20.0;
+
+pub fn gpu_active(s: &AppState) -> bool {
+    let now = s
+        .collector
+        .latest
+        .as_ref()
+        .map(|m| m.gpu_usage.1 * 100.0)
+        .unwrap_or(0.0);
+    if now >= GPU_ACTIVE_PCT {
+        return true;
+    }
+    // Short hysteresis window so a brief burst doesn't flicker the layout.
+    s.collector
+        .history
+        .gpu
+        .to_vec()
+        .into_iter()
+        .rev()
+        .take(12)
+        .any(|v| v >= GPU_ACTIVE_PCT)
+}
+
 /// Overview grid regions, shared by drawing and hit-testing.
+/// All 3 rows share a clean 65% / 35% right-column split.
+/// Row 0 is `CPU | Thermals` when GPU is idle, or `CPU | GPU | Thermals`
+/// when GPU usage is >= 5%.
 pub struct OverviewLayout {
-    /// CPU, GPU, Ram, Thermals, Power.
-    pub cards: [ratatui::layout::Rect; 5],
+    /// CPU, Thermals, RAM, Power.
+    pub cards: [ratatui::layout::Rect; 4],
+    /// Present only when GPU is active (>= 5% recently).
+    pub gpu: Option<ratatui::layout::Rect>,
     pub processes: ratatui::layout::Rect,
     pub network: ratatui::layout::Rect,
     pub disk: ratatui::layout::Rect,
 }
 
-/// Overview focus order (reading order) -> detail tab index.
-/// 0..5 are the stat cards; 5/6/7 are processes / network / disk.
-pub const FOCUS_TABS: [usize; 8] = [1, 2, 3, 7, 4, 8, 5, 6];
+/// Overview focus order -> detail tab index.
+/// 0=CPU, 1=Thermals, 2=RAM, 3=Power, 4=Processes, 5=Network, 6=Disk, 7=GPU (dynamic).
+pub const FOCUS_TABS: [usize; 8] = [1, 7, 3, 4, 8, 5, 6, 2];
 
-pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
+pub fn overview_layout(area: ratatui::layout::Rect, show_gpu: bool) -> OverviewLayout {
     let card_height = if area.height >= 22 {
         (area.height / 4).clamp(7, 14)
     } else {
@@ -34,15 +64,17 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
         Constraint::Min(0),
     ])
     .split(area);
-    // CPU is the headline metric, so it takes two thirds of the top row.
-    let top = Layout::horizontal([Constraint::Percentage(67), Constraint::Percentage(33)])
+    let top_cols = Layout::horizontal([Constraint::Percentage(65), Constraint::Min(0)])
         .split(rows[0]);
-    let bottom = Layout::horizontal([
-        Constraint::Percentage(33),
-        Constraint::Percentage(34),
-        Constraint::Percentage(33),
-    ])
-    .split(rows[1]);
+    let (cpu, gpu, thermals) = if show_gpu {
+        let left = Layout::horizontal([Constraint::Percentage(60), Constraint::Min(0)])
+            .split(top_cols[0]);
+        (left[0], Some(left[1]), top_cols[1])
+    } else {
+        (top_cols[0], None, top_cols[1])
+    };
+    let mid = Layout::horizontal([Constraint::Percentage(65), Constraint::Min(0)])
+        .split(rows[1]);
     let mut processes = ratatui::layout::Rect::default();
     let mut network = ratatui::layout::Rect::default();
     let mut disk = ratatui::layout::Rect::default();
@@ -57,7 +89,8 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
         disk = chart_rows[1];
     }
     OverviewLayout {
-        cards: [top[0], top[1], bottom[0], bottom[1], bottom[2]],
+        cards: [cpu, thermals, mid[0], mid[1]],
+        gpu,
         processes,
         network,
         disk,
@@ -66,13 +99,14 @@ pub fn overview_layout(area: ratatui::layout::Rect) -> OverviewLayout {
 
 /// Focused overview cell for a keyboard position (0..=7).
 #[cfg(test)]
-pub fn focus_rect(focus: usize, area: ratatui::layout::Rect) -> ratatui::layout::Rect {
-    let l = overview_layout(area);
+pub fn focus_rect(focus: usize, area: ratatui::layout::Rect, show_gpu: bool) -> ratatui::layout::Rect {
+    let l = overview_layout(area, show_gpu);
     match focus {
-        0..=4 => l.cards[focus],
-        5 => l.processes,
-        6 => l.network,
-        _ => l.disk,
+        0..=3 => l.cards[focus],
+        4 => l.processes,
+        5 => l.network,
+        6 => l.disk,
+        _ => l.gpu.unwrap_or_default(),
     }
 }
 
@@ -94,43 +128,40 @@ fn scroll_offset(selected: usize, current: usize, visible: usize) -> usize {
     }
 }
 
-/// Explicit directional navigation over the 8-cell Overview grid:
+/// Explicit directional navigation over the Overview grid.
 ///
 /// ```text
-/// [0: CPU      ] [1: GPU    ]
-/// [2: RAM][3:Th] [4: Power  ]
-/// [5: Processes] [6: Network]
-///                [7: Disk   ]
+/// [0: CPU ] ([7: GPU]) [1: Thermals]
+/// [2: RAM            ] [3: Power   ]
+/// [4: Processes      ] [5: Network ]
+///                      [6: Disk    ]
 /// ```
-///
-/// Uses a fixed table instead of center-distance math so pressing Up from
-/// Processes always lands on RAM instead of skipping straight to CPU.
-pub fn neighbor(focus: usize, dx: i32, dy: i32) -> usize {
+pub fn neighbor(focus: usize, dx: i32, dy: i32, show_gpu: bool) -> usize {
+    let focus = if focus == 7 && !show_gpu { 0 } else { focus };
     match (focus, dx, dy) {
-        // Row 0: CPU, GPU
-        (0, 1, 0) => 1,
+        // Row 0: CPU, optional GPU (7), Thermals
+        (0, 1, 0) => if show_gpu { 7 } else { 1 },
         (0, 0, 1) => 2,
-        (1, -1, 0) => 0,
-        (1, 0, 1) => 4,
-        // Row 1: RAM, Thermals, Power
+        (7, -1, 0) => 0,
+        (7, 1, 0) => 1,
+        (7, 0, 1) => 2,
+        (1, -1, 0) => if show_gpu { 7 } else { 0 },
+        (1, 0, 1) => 3,
+        // Row 1: RAM, Power
         (2, 1, 0) => 3,
         (2, 0, -1) => 0,
-        (2, 0, 1) => 5,
+        (2, 0, 1) => 4,
         (3, -1, 0) => 2,
-        (3, 1, 0) => 4,
-        (3, 0, -1) => 0,
+        (3, 0, -1) => 1,
         (3, 0, 1) => 5,
-        (4, -1, 0) => 3,
-        (4, 0, -1) => 1,
-        (4, 0, 1) => 6,
         // Row 2: Processes, Network / Disk
-        (5, 1, 0) => 6,
-        (5, 0, -1) => 2,
-        (6, -1, 0) => 5,
-        (6, 0, -1) => 4,
-        (6, 0, 1) => 7,
-        (7, -1, 0) => 5,
-        (7, 0, -1) => 6,
+        (4, 1, 0) => 5,
+        (4, 0, -1) => 2,
+        (5, -1, 0) => 4,
+        (5, 0, -1) => 3,
+        (5, 0, 1) => 6,
+        (6, -1, 0) => 4,
+        (6, 0, -1) => 5,
         _ => focus,
     }
 }
@@ -183,18 +214,20 @@ fn detail_sections(inner: Rect) -> [Rect; 3] {
 }
 
 /// Overview cell under (x, y), if any.
-pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect) -> Option<usize> {
-    let l = overview_layout(area);
+pub fn focus_at(x: u16, y: u16, area: ratatui::layout::Rect, show_gpu: bool) -> Option<usize> {
+    let l = overview_layout(area, show_gpu);
     let hit = |r: &ratatui::layout::Rect| r.width > 0 && r.height > 0 && r.contains((x, y).into());
     if let Some(i) = l.cards.iter().position(hit) {
         return Some(i);
     }
-    if hit(&l.processes) {
-        Some(5)
-    } else if hit(&l.network) {
-        Some(6)
-    } else if hit(&l.disk) {
+    if l.gpu.as_ref().is_some_and(hit) {
         Some(7)
+    } else if hit(&l.processes) {
+        Some(4)
+    } else if hit(&l.network) {
+        Some(5)
+    } else if hit(&l.disk) {
+        Some(6)
     } else {
         None
     }
@@ -222,36 +255,47 @@ mod layout_tests {
     fn overview_boxes_stay_inside_the_area() {
         for (w, h) in [(80, 24), (120, 40), (40, 12)] {
             let area = Rect::new(0, 0, w, h);
-            for card in overview_layout(area).cards {
-                assert!(card.right() <= area.right() && card.bottom() <= area.bottom());
+            for show_gpu in [false, true] {
+                let l = overview_layout(area, show_gpu);
+                for card in l.cards {
+                    assert!(card.right() <= area.right() && card.bottom() <= area.bottom());
+                }
+                if let Some(gpu) = l.gpu {
+                    assert!(gpu.right() <= area.right() && gpu.bottom() <= area.bottom());
+                }
             }
         }
     }
 
     #[test]
     fn neighbor_follows_the_stacked_right_column() {
-        assert_eq!(neighbor(0, 1, 0), 1); // CPU -> GPU
-        assert_eq!(neighbor(0, 0, 1), 2); // CPU -> RAM
-        assert_eq!(neighbor(5, 0, -1), 2); // Processes -> RAM (never skips to CPU)
-        assert_eq!(neighbor(2, 0, -1), 0); // RAM -> CPU
-        assert_eq!(neighbor(3, 0, -1), 0); // Thermals -> CPU
-        assert_eq!(neighbor(3, 0, 1), 5); // Thermals -> Processes
-        assert_eq!(neighbor(6, 0, 1), 7); // Network -> Disk
-        assert_eq!(neighbor(7, 0, -1), 6); // Disk -> Network
-        assert_eq!(neighbor(6, 0, -1), 4); // Network -> Power
-        assert_eq!(neighbor(4, 0, -1), 1); // Power -> GPU
-        assert_eq!(neighbor(7, -1, 0), 5); // Disk -> Processes
+        assert_eq!(neighbor(0, 1, 0, false), 1); // CPU -> Thermals
+        assert_eq!(neighbor(0, 1, 0, true), 7); // CPU -> GPU (when active)
+        assert_eq!(neighbor(7, 1, 0, true), 1); // GPU -> Thermals
+        assert_eq!(neighbor(7, -1, 0, true), 0); // GPU -> CPU
+        assert_eq!(neighbor(7, 0, 1, true), 2); // GPU -> RAM
+        assert_eq!(neighbor(0, 0, 1, false), 2); // CPU -> RAM
+        assert_eq!(neighbor(4, 0, -1, false), 2); // Processes -> RAM
+        assert_eq!(neighbor(2, 0, -1, false), 0); // RAM -> CPU
+        assert_eq!(neighbor(2, 1, 0, false), 3); // RAM -> Power
+        assert_eq!(neighbor(3, 0, -1, false), 1); // Power -> Thermals
+        assert_eq!(neighbor(5, 0, 1, false), 6); // Network -> Disk
+        assert_eq!(neighbor(6, 0, -1, false), 5); // Disk -> Network
+        assert_eq!(neighbor(5, 0, -1, false), 3); // Network -> Power
+        assert_eq!(neighbor(6, -1, 0, false), 4); // Disk -> Processes
     }
 
     #[test]
     fn focus_at_matches_every_cell() {
         let area = Rect::new(0, 0, 100, 30);
-        for focus in 0..8 {
-            let r = focus_rect(focus, area);
+        for focus in 0..7 {
+            let r = focus_rect(focus, area, false);
             if r.width > 0 && r.height > 0 {
-                assert_eq!(focus_at(r.x, r.y, area), Some(focus));
+                assert_eq!(focus_at(r.x, r.y, area, false), Some(focus));
             }
         }
+        let g = focus_rect(7, area, true);
+        assert_eq!(focus_at(g.x, g.y, area, true), Some(7));
     }
 }
 
@@ -333,16 +377,27 @@ fn fan_box(f: &mut Frame, area: Rect, fan: &Fan, hist: &[f32]) {
     let ratio = ((fan.actual - fan.min) / span).clamp(0.0, 1.0);
     let bar_w = (inner.width as usize).saturating_sub(12).clamp(4, 48);
     let filled = (ratio * bar_w as f32).round() as usize;
+    let mut bar_spans = gradient_braille_bar(filled, bar_w);
+    bar_spans.push(Span::styled(format!(" {:>3.0}%", ratio * 100.0), Style::new().fg(DIM)));
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled)),
-                Style::new().fg(usage_color(ratio * 100.0)),
-            ),
-            Span::styled(format!(" {:>3.0}%", ratio * 100.0), Style::new().fg(DIM)),
-        ])),
+        Paragraph::new(Line::from(bar_spans)),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
+}
+
+/// Horizontal Braille bar painted left-to-right with `nord_gradient()`.
+fn gradient_braille_bar(filled: usize, bar_w: usize) -> Vec<Span<'static>> {
+    let pal = crate::theme::nord_gradient();
+    let denom = bar_w.saturating_sub(1).max(1) as f32;
+    let mut spans = Vec::with_capacity(filled + 1);
+    for i in 0..filled.min(bar_w) {
+        spans.push(Span::styled("⣿", Style::new().fg(pal.color_at(i as f32 / denom))));
+    }
+    let rest = bar_w.saturating_sub(filled);
+    if rest > 0 {
+        spans.push(Span::styled("⠂".repeat(rest), Style::new().fg(DIM)));
+    }
+    spans
 }
 
 /// Reusable bordered metric card matching `fan_box` (used across detail views
@@ -356,8 +411,7 @@ fn metric_box(
     detail: String,
     ratio: f32,
 ) {
-    let color = usage_color(ratio.clamp(0.0, 1.0) * 100.0);
-    metric_box_colored(f, area, title, badge, primary, detail, ratio, color);
+    metric_box_inner(f, area, title, badge, primary, detail, ratio, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -370,6 +424,20 @@ fn metric_box_colored(
     detail: String,
     ratio: f32,
     bar_color: ratatui::style::Color,
+) {
+    metric_box_inner(f, area, title, badge, primary, detail, ratio, Some(bar_color));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metric_box_inner(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    badge: &str,
+    primary: String,
+    detail: String,
+    ratio: f32,
+    solid_color: Option<ratatui::style::Color>,
 ) {
     if area.width < 18 || area.height < 4 {
         return;
@@ -396,14 +464,16 @@ fn metric_box_colored(
     );
     let bar_w = (inner.width as usize).saturating_sub(6).clamp(4, 48);
     let filled = (ratio * bar_w as f32).round() as usize;
+    let mut bar_spans = match solid_color {
+        Some(c) => vec![
+            Span::styled("⣿".repeat(filled), Style::new().fg(c)),
+            Span::styled("⠂".repeat(bar_w - filled), Style::new().fg(DIM)),
+        ],
+        None => gradient_braille_bar(filled, bar_w),
+    };
+    bar_spans.push(Span::styled(format!(" {:>3.0}%", ratio * 100.0), Style::new().fg(DIM)));
     f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled)),
-                Style::new().fg(bar_color),
-            ),
-            Span::styled(format!(" {:>3.0}%", ratio * 100.0), Style::new().fg(DIM)),
-        ])),
+        Paragraph::new(Line::from(bar_spans)),
         Rect::new(inner.x, inner.y + 1, inner.width, 1),
     );
 }
@@ -440,14 +510,15 @@ fn fan_overview_chart(
 }
 
 pub fn draw(f: &mut Frame, s: &AppState) {
+    let header_h = if s.tab == 0 { 0 } else { 1 };
     let rows = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(header_h),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(f.area());
 
-    // Breadcrumb when drilled in; quiet status bar on Overview.
+    // Breadcrumb only when drilled into a detail view; Overview uses full height.
     if s.tab != 0 {
         let crumbs = Line::from(vec![
             Span::styled(" ‹ Overview", Style::new().fg(DIM)),
@@ -455,22 +526,6 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             Span::styled(TAB_LABELS[s.tab], Style::new().fg(BRIGHT).bold()),
         ]);
         f.render_widget(Paragraph::new(crumbs), rows[0]);
-    } else {
-        let load1 = sysinfo::System::load_average().one;
-        let pressure = s
-            .collector
-            .latest_mem
-            .as_ref()
-            .map(|a| a.pressure_str())
-            .unwrap_or("—");
-        let header = Line::from(vec![
-            Span::styled(" KomodoMon", Style::new().fg(BRIGHT).bold()),
-            Span::styled("  ·  ", Style::new().fg(DIM)),
-            Span::styled(format!("load {load1:.2}"), Style::new().fg(DIM)),
-            Span::styled("  ·  pressure ", Style::new().fg(DIM)),
-            Span::styled(pressure, Style::new().fg(pressure_color(pressure))),
-        ]);
-        f.render_widget(Paragraph::new(header), rows[0]);
     }
 
     let area = rows[1];
@@ -484,7 +539,8 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 return;
             };
 
-            let lay = overview_layout(area);
+            let show_gpu = gpu_active(s);
+            let lay = overview_layout(area, show_gpu);
             let cards = lay.cards;
 
             let (total_power, cpu_power, _, cpu_power_missing) =
@@ -501,56 +557,12 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 format!("load {:.2}   {cpu_p_label} W", sysinfo::System::load_average().one), s.focus == 0);
             components::mini_history(f, cards[0], &h.cpu.to_vec(), 100.0, HistoryKind::Usage);
 
-            let gpu_pct = m.gpu_usage.1 * 100.0;
-            components::stat(f, cards[1], "◈ GPU",
-                format!("{gpu_pct:.0}%"),
-                format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 1);
-            components::mini_history(f, cards[1], &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
-
-            match &s.collector.latest_mem {
-                Some(a) => {
-                    let b = components::panel_focused("▣ RAM", s.focus == 2);
-                    let inner = b.inner(cards[2]);
-                    f.render_widget(b, cards[2]);
-                    f.render_widget(
-                        Paragraph::new(vec![
-                            Line::from(Span::styled(
-                                format!("{:.0}%  {:.1}/{:.1} GB", a.used_pct(), a.used as f64 / GIB, a.total as f64 / GIB),
-                                Style::new().fg(BRIGHT).bold(),
-                            )),
-                            Line::from(vec![
-                                Span::styled("■ ", Style::new().fg(crate::theme::COOL)),
-                                Span::styled(format!("App {:.1}", a.app as f64 / GIB), Style::new().fg(DIM)),
-                                Span::styled(" · ", Style::new().fg(DIM)),
-                                Span::styled("■ ", Style::new().fg(crate::theme::FROST)),
-                                Span::styled(format!("Wired {:.1}", a.wired as f64 / GIB), Style::new().fg(DIM)),
-                                Span::styled(" · ", Style::new().fg(DIM)),
-                                Span::styled("■ ", Style::new().fg(crate::theme::TITLE)),
-                                Span::styled(format!("Comp {:.1}", a.compressed as f64 / GIB), Style::new().fg(DIM)),
-                            ]),
-                        ]),
-                        inner,
-                    );
-                    let app_h = h.app_pct.to_vec();
-                    let wired_h = h.wired_pct.to_vec();
-                    let comp_h = h.comp_pct.to_vec();
-                    components::stacked_mini_history(
-                        f,
-                        cards[2],
-                        [
-                            (&app_h, crate::theme::COOL),
-                            (&wired_h, crate::theme::FROST),
-                            (&comp_h, crate::theme::TITLE),
-                        ],
-                        100.0,
-                    );
-                }
-                None => {
-                    components::stat(f, cards[2], "▣ RAM",
-                        format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / GIB, m.memory.ram_total as f64 / GIB),
-                        format!("swap {:.1} GB", m.memory.swap_usage as f64 / GIB), s.focus == 2);
-                    components::mini_history(f, cards[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
-                }
+            if let Some(gpu_rect) = lay.gpu {
+                let gpu_pct = m.gpu_usage.1 * 100.0;
+                components::stat(f, gpu_rect, "◈ GPU",
+                    format!("{gpu_pct:.0}%"),
+                    format!("{} MHz   {:.1} W", m.gpu_usage.0, m.gpu_power), s.focus == 7);
+                components::mini_history(f, gpu_rect, &h.gpu.to_vec(), 100.0, HistoryKind::Usage);
             }
 
             // Fans are a temperature response, not a KPI of their own: at idle
@@ -564,28 +576,222 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 .as_ref()
                 .and_then(|t| t.hottest.as_ref().map(|(_, v)| *v))
                 .unwrap_or_else(|| ct.max(gt));
-            let fan_rpm: f32 = if s.fans.available {
-                s.fans.fans.iter().map(|x| x.actual).sum()
+            let fan_avg_rpm: f32 = if s.fans.available && !s.fans.fans.is_empty() {
+                s.fans.fans.iter().map(|x| x.actual).sum::<f32>() / s.fans.fans.len() as f32
             } else {
                 0.0
             };
             let fan_note = if !s.fans.available || s.fans.fans.is_empty() {
                 String::new()
-            } else if fan_rpm < 1.0 {
+            } else if fan_avg_rpm < 1.0 {
                 "   passive".to_string()
             } else {
-                format!("   {fan_rpm:.0} RPM")
+                format!("   {fan_avg_rpm:.0} RPM")
             };
-            components::stat(f, cards[3], "◌ Thermals",
+            components::stat(f, cards[1], "◌ Thermals",
                 format!("{ct:.0} °C"),
-                format!("GPU {gt:.0} · hot {hot:.0} °C{fan_note}"), s.focus == 3);
-            components::mini_history(f, cards[3], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
+                format!("GPU {gt:.0} · hot {hot:.0} °C{fan_note}"), s.focus == 1);
+            components::mini_history(f, cards[1], &h.cpu_temp.to_vec(), 100.0, HistoryKind::Temp);
 
-            components::stat(f, cards[4], "ϟ Power",
+            // Wide RAM card (65% width): left = compact Braille composition
+            // bars; right = Memory Pressure timeline (already tracked in h.memory_pressure).
+            match &s.collector.latest_mem {
+                Some(a) => {
+                    let b = components::panel_focused("▣ RAM", s.focus == 2);
+                    let inner = b.inner(cards[2]);
+                    f.render_widget(b, cards[2]);
+                    let h_in = inner.height as usize;
+                    let w_in = inner.width as usize;
+                    if h_in > 0 && w_in > 0 {
+                        let split_p = w_in >= 44;
+                        let (left_area, right_area) = if split_p {
+                            let cols = Layout::horizontal([
+                                Constraint::Percentage(60),
+                                Constraint::Length(2),
+                                Constraint::Min(0),
+                            ])
+                            .split(inner);
+                            (cols[0], Some(cols[2]))
+                        } else {
+                            (inner, None)
+                        };
+
+                        let lw = left_area.width as usize;
+                        let swap_active = a.swap_used >= 10_485_760;
+                        let swap_label = if swap_active {
+                            Some(format!("swap {:.1} GB", a.swap_used as f64 / GIB))
+                        } else {
+                            None
+                        };
+                        let mut left_spans = vec![Span::styled(
+                            format!("{:.1} / {:.1} GB", a.used as f64 / GIB, a.total as f64 / GIB),
+                            Style::new().fg(BRIGHT).bold(),
+                        )];
+                        if right_area.is_none()
+                            && let Some(ref lbl) = swap_label
+                        {
+                            let left_text = format!(
+                                "{:.1} / {:.1} GB",
+                                a.used as f64 / GIB,
+                                a.total as f64 / GIB
+                            );
+                            let pad = lw.saturating_sub(left_text.chars().count() + lbl.chars().count());
+                            left_spans.push(Span::styled(" ".repeat(pad), Style::new()));
+                            left_spans.push(Span::styled(lbl.clone(), Style::new().fg(WARM)));
+                        }
+                        f.render_widget(
+                            Paragraph::new(Line::from(left_spans)),
+                            Rect::new(left_area.x, left_area.y, left_area.width, 1),
+                        );
+
+                        let total_f = a.total.max(1) as f32;
+                        let rows = [
+                            ("App", a.app, crate::theme::COOL, false),
+                            ("Wired", a.wired, crate::theme::FROST, false),
+                            ("Compressed", a.compressed, crate::theme::TITLE, false),
+                            ("Cached", a.cached, DIM, true),
+                        ];
+                        let body_y = left_area.y + 1;
+                        let body_h = left_area.bottom().saturating_sub(body_y) as usize;
+                        if body_h > 0 {
+                            let show_seg = body_h >= 5;
+                            let items_count = if show_seg { 5 } else { body_h.min(4) };
+                            let positions: Vec<u16> = if body_h >= 9 && show_seg {
+                                let top = body_y + ((body_h - 9) / 2) as u16;
+                                (0..5).map(|i| top + i as u16 * 2).collect()
+                            } else if show_seg && body_h >= 6 {
+                                let top = body_y + ((body_h - 6) / 2) as u16;
+                                vec![top, top + 2, top + 3, top + 4, top + 5]
+                            } else {
+                                (0..items_count).map(|i| body_y + i as u16).collect()
+                            };
+                            let slot_y = |idx: usize| positions[idx];
+                            let mut row_start_idx = 0usize;
+                            if show_seg {
+                                let app_c = ((a.app as f32 / total_f) * lw as f32).round() as usize;
+                                let wired_c = ((a.wired as f32 / total_f) * lw as f32).round() as usize;
+                                let comp_c = ((a.compressed as f32 / total_f) * lw as f32).round() as usize;
+                                let a_c = app_c.min(lw);
+                                let wi_c = wired_c.min(lw.saturating_sub(a_c));
+                                let c_c = comp_c.min(lw.saturating_sub(a_c + wi_c));
+                                let free_c = lw.saturating_sub(a_c + wi_c + c_c);
+                                f.render_widget(
+                                    Paragraph::new(Line::from(vec![
+                                        Span::styled("⣿".repeat(a_c), Style::new().fg(crate::theme::COOL)),
+                                        Span::styled("⣿".repeat(wi_c), Style::new().fg(crate::theme::FROST)),
+                                        Span::styled("⣿".repeat(c_c), Style::new().fg(crate::theme::TITLE)),
+                                        Span::styled("⠂".repeat(free_c), Style::new().fg(DIM)),
+                                    ])),
+                                    Rect::new(left_area.x, slot_y(0), left_area.width, 1),
+                                );
+                                row_start_idx = 1;
+                            }
+                            let bar_w = lw.saturating_sub(26).clamp(4, 36);
+                            let rows_to_show = items_count.saturating_sub(row_start_idx);
+                            for (i, (label, bytes, color, reclaimable)) in rows.iter().take(rows_to_show).enumerate() {
+                                let ratio = (*bytes as f32 / total_f).clamp(0.0, 1.0);
+                                let filled = (ratio * bar_w as f32).round() as usize;
+                                let tag = if *reclaimable {
+                                    "rec".to_string()
+                                } else {
+                                    format!("{:>2.0}%", ratio * 100.0)
+                                };
+                                f.render_widget(
+                                    Paragraph::new(Line::from(vec![
+                                        Span::styled(format!("{label:<11} "), Style::new().fg(DIM)),
+                                        Span::styled(
+                                            format!("{}{}", "⣿".repeat(filled), "⠂".repeat(bar_w - filled)),
+                                            Style::new().fg(*color),
+                                        ),
+                                        Span::styled(
+                                            format!("  {:>4.1} GB  ", *bytes as f64 / GIB),
+                                            Style::new().fg(if *reclaimable { DIM } else { BRIGHT }),
+                                        ),
+                                        Span::styled(format!("{tag:>3}"), Style::new().fg(DIM)),
+                                    ])),
+                                    Rect::new(left_area.x, slot_y(row_start_idx + i), left_area.width, 1),
+                                );
+                            }
+                        }
+
+                        if let Some(ra) = right_area {
+                            f.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
+                                    "Pressure",
+                                    Style::new().fg(DIM),
+                                ))),
+                                Rect::new(ra.x, ra.y, ra.width, 1),
+                            );
+                            if ra.height >= 2 {
+                                let chart_h = if swap_label.is_some() && ra.height >= 3 {
+                                    ra.height - 2
+                                } else {
+                                    ra.height - 1
+                                };
+                                let chart_rect = Rect::new(ra.x, ra.y + 1, ra.width, chart_h);
+                                let raw_p = h.memory_pressure.to_vec();
+                                let p_min = raw_p.iter().copied().fold(f32::INFINITY, f32::min);
+                                let p_max = raw_p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                let floor = if p_min.is_finite() {
+                                    (p_min - 1.5).max(0.0)
+                                } else {
+                                    0.0
+                                };
+                                let zoomed: Vec<f32> = raw_p
+                                    .into_iter()
+                                    .map(|v| (v - floor).max(0.0))
+                                    .collect();
+                                // Keep headroom above the curve so mild ripples look like
+                                // calm rolling waves instead of filling the whole box.
+                                let z_max = if p_max.is_finite() && p_min.is_finite() {
+                                    (p_max - floor).max(6.0) * 1.6
+                                } else {
+                                    10.0
+                                };
+                                let p_pal = crate::theme::nord_gradient();
+                                crate::widgets::BrailleChart::new(
+                                    &zoomed,
+                                    crate::widgets::ChartMode::FilledArea,
+                                )
+                                .max(z_max)
+                                .palette(&p_pal)
+                                .render(chart_rect, f.buffer_mut());
+                                if let Some(lbl) = swap_label
+                                    && ra.height >= 3
+                                {
+                                    f.render_widget(
+                                        Paragraph::new(Line::from(Span::styled(
+                                            lbl,
+                                            Style::new().fg(WARM),
+                                        ))),
+                                        Rect::new(ra.x, ra.bottom() - 1, ra.width, 1),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    components::stat(f, cards[2], "▣ RAM",
+                        format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / GIB, m.memory.ram_total as f64 / GIB),
+                        format!("swap {:.1} GB", m.memory.swap_usage as f64 / GIB), s.focus == 2);
+                    components::mini_history(f, cards[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
+                }
+            }
+
+            let mut power_parts = vec![format!("CPU {cpu_p_label}")];
+            if !show_gpu {
+                let gpu_pct = m.gpu_usage.1 * 100.0;
+                power_parts.push(format!("GPU {:.1} ({gpu_pct:.0}%)", m.gpu_power));
+            }
+            if m.ane_power >= 0.1 {
+                power_parts.push(format!("ANE {:.1}", m.ane_power));
+            }
+            components::stat(f, cards[3], "ϟ Power",
                 format!("{total_power:.1} W"),
-                format!("CPU {cpu_p_label}   GPU {:.1}   ANE {:.1}", m.gpu_power, m.ane_power), s.focus == 4);
+                power_parts.join(" · "), s.focus == 3);
             let power_max = h.total_power.to_vec().iter().copied().fold(1.0, f32::max);
-            components::mini_history(f, cards[4], &h.total_power.to_vec(), power_max, HistoryKind::Power);
+            components::mini_history(f, cards[3], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
             if lay.processes.height >= 4 {
                 let sort_label = if s.processes.sort_mem { "MEM" } else { "CPU" };
@@ -594,7 +800,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 } else {
                     format!("▤ Processes · top {sort_label} [{}]", s.processes.filter)
                 };
-                let process_panel = components::panel_focused(&proc_title, s.focus == 5);
+                let process_panel = components::panel_focused(&proc_title, s.focus == 4);
                 let process_inner = process_panel.inner(lay.processes);
                 f.render_widget(process_panel, lay.processes);
                 let name_width = process_inner.width.saturating_sub(15) as usize;
@@ -603,21 +809,28 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 ))];
                 lines.extend(s.processes.view().into_iter().take(process_inner.height.saturating_sub(1) as usize).map(|p| {
                     let name: String = p.name.chars().take(name_width).collect();
+                    let cpu_color = if p.cpu >= 100.0 {
+                        crate::theme::HOT
+                    } else if p.cpu >= 50.0 {
+                        WARM
+                    } else {
+                        DIM
+                    };
                     Line::from(vec![
                         Span::styled(format!("{name:<name_width$} "), Style::new().fg(BRIGHT)),
-                        Span::styled(format!("{:>4.0}% {:>5.0}MB", p.cpu, p.mem_bytes as f64 / MIB), Style::new().fg(DIM)),
+                        Span::styled(format!("{:>4.0}% ", p.cpu), Style::new().fg(cpu_color)),
+                        Span::styled(format!("{:>5.0}MB", p.mem_bytes as f64 / MIB), Style::new().fg(DIM)),
                     ])
                 }));
                 f.render_widget(Paragraph::new(lines), process_inner);
 
-                // Keep core-cluster history on the CPU detail tab.
                 let rx = h.net_rx.last().copied().unwrap_or(0.0);
                 let tx = h.net_tx.last().copied().unwrap_or(0.0);
                 let rx_history = h.net_rx.to_vec();
                 let tx_history = h.net_tx.to_vec();
                 let traffic: Vec<f32> = rx_history.iter().zip(tx_history.iter()).map(|(rx, tx)| rx + tx).collect();
                 let traffic_max = traffic.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.network, "⇅ Network", format!("↓ {}    ↑ {}", fmt_rate(rx as f64), fmt_rate(tx as f64)), &traffic, traffic_max, HistoryKind::Usage, s.focus == 6);
+                components::overview_chart(f, lay.network, "⇅ Network", format!("↓ {}    ↑ {}", fmt_rate(rx as f64), fmt_rate(tx as f64)), &traffic, traffic_max, HistoryKind::Power, s.focus == 5);
 
                 let disk_read = h.disk_read.last().copied().unwrap_or(0.0);
                 let disk_write = h.disk_write.last().copied().unwrap_or(0.0);
@@ -625,7 +838,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 let write_history = h.disk_write.to_vec();
                 let disk_io: Vec<f32> = read_history.iter().zip(write_history.iter()).map(|(read, write)| read + write).collect();
                 let disk_max = disk_io.iter().copied().fold(1.0f32, f32::max);
-                components::overview_chart(f, lay.disk, "◧ Disk I/O", format!("R {}    W {}", fmt_rate(disk_read as f64), fmt_rate(disk_write as f64)), &disk_io, disk_max, HistoryKind::Power, s.focus == 7);
+                components::overview_chart(f, lay.disk, "◧ Disk I/O", format!("R {}    W {}", fmt_rate(disk_read as f64), fmt_rate(disk_write as f64)), &disk_io, disk_max, HistoryKind::Power, s.focus == 6);
             }
         }
         "CPU" => {
@@ -764,7 +977,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 "DIE",
                 format!("{:.2} W", m.gpu_power),
                 format!("avg {:.2} W  peak {:.2} W  temp {:.1}°C", pavg, p_peak, gpu_temp),
-                m.gpu_power / p_peak.max(0.01),
+                m.gpu_power / pmax,
             );
         }
         "NET" => {
@@ -793,33 +1006,66 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             );
             let rx_hist = h.net_rx.to_vec();
             let tx_hist = h.net_tx.to_vec();
-            let max = rx_hist.iter().chain(tx_hist.iter()).cloned().fold(1.0f32, f32::max);
+            let rx_peak = rx_hist.iter().copied().fold(0.0f32, f32::max);
+            let tx_peak = tx_hist.iter().copied().fold(0.0f32, f32::max);
+            let max = rx_peak.max(tx_peak).max(1.0);
             let boxes = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(v[1]);
-            components::overview_chart(f, boxes[0], "DOWNLOAD", fmt_rate(rx0), &rx_hist, max, HistoryKind::Usage, false);
+            components::overview_chart(f, boxes[0], "DOWNLOAD", fmt_rate(rx0), &rx_hist, max, HistoryKind::Power, false);
             components::overview_chart(f, boxes[1], "UPLOAD", fmt_rate(tx0), &tx_hist, max, HistoryKind::Power, false);
 
-            let iface_block = Block::bordered()
-                .border_style(Style::new().fg(BORDER_NORMAL))
-                .title(Line::from(vec![
-                    Span::styled(" Interfaces ", Style::new().fg(BRIGHT).bold()),
-                    Span::styled(format!(" {} ", h.net_ifaces.len()), Style::new().fg(DIM)),
-                ]));
-            let iface_inner = iface_block.inner(v[2]);
-            f.render_widget(iface_block, v[2]);
-            let mut lines: Vec<Line> = Vec::new();
-            for (name, rx, tx) in h.net_ifaces.iter().take(iface_inner.height as usize) {
-                let active = (*rx + *tx) > 1.0;
-                let val = if active { BRIGHT } else { DIM };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{name:<10}"), Style::new().fg(DIM)),
-                    Span::styled(format!("↓ {:>10}    ", fmt_rate(*rx)), Style::new().fg(val)),
-                    Span::styled(format!("↑ {:>10}", fmt_rate(*tx)), Style::new().fg(val)),
-                ]));
+            let card_rows = Layout::vertical([
+                Constraint::Length(4),
+                Constraint::Length(4),
+                Constraint::Min(0),
+            ])
+            .split(v[2]);
+            metric_box(
+                f,
+                card_rows[0],
+                "Download",
+                "RX",
+                fmt_rate(rx0),
+                format!("peak {}", fmt_rate(rx_peak as f64)),
+                rx0 as f32 / max,
+            );
+            metric_box(
+                f,
+                card_rows[1],
+                "Upload",
+                "TX",
+                fmt_rate(tx0),
+                format!("peak {}", fmt_rate(tx_peak as f64)),
+                tx0 as f32 / max,
+            );
+            if card_rows[2].height >= 3 {
+                let iface_block = Block::bordered()
+                    .border_style(Style::new().fg(BORDER_NORMAL))
+                    .title(Line::from(vec![
+                        Span::styled(" Active Interfaces ", Style::new().fg(BRIGHT).bold()),
+                        Span::styled(format!(" {active_count}/{} ", h.net_ifaces.len()), Style::new().fg(DIM)),
+                    ]));
+                let iface_inner = iface_block.inner(card_rows[2]);
+                f.render_widget(iface_block, card_rows[2]);
+                let lines: Vec<Line> = h
+                    .net_ifaces
+                    .iter()
+                    .filter(|(_, r, t)| *r + *t > 1.0)
+                    .take(iface_inner.height as usize)
+                    .map(|(name, rx, tx)| {
+                        Line::from(vec![
+                            Span::styled(format!("{name:<10}"), Style::new().fg(DIM)),
+                            Span::styled(format!("↓ {:>10}    ", fmt_rate(*rx)), Style::new().fg(BRIGHT)),
+                            Span::styled(format!("↑ {:>10}", fmt_rate(*tx)), Style::new().fg(BRIGHT)),
+                        ])
+                    })
+                    .collect();
+                let lines = if lines.is_empty() {
+                    vec![Line::from(Span::styled("idle", Style::new().fg(DIM)))]
+                } else {
+                    lines
+                };
+                f.render_widget(Paragraph::new(lines), iface_inner);
             }
-            if lines.is_empty() {
-                lines.push(Line::from(Span::styled("no interfaces yet…", Style::new().fg(DIM))));
-            }
-            f.render_widget(Paragraph::new(lines), iface_inner);
         }
         "DISK" => {
             let read = s.collector.disk_read_bps;
@@ -850,7 +1096,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 v[0],
             );
             let boxes = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(v[1]);
-            components::overview_chart(f, boxes[0], "READ", fmt_rate(read), &read_history, max, HistoryKind::Usage, false);
+            components::overview_chart(f, boxes[0], "READ", fmt_rate(read), &read_history, max, HistoryKind::Power, false);
             components::overview_chart(f, boxes[1], "WRITE", fmt_rate(write), &write_history, max, HistoryKind::Power, false);
 
             let card_rows = Layout::vertical([Constraint::Length(4), Constraint::Length(4), Constraint::Min(0)]).split(v[2]);
@@ -860,7 +1106,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         "MEM" => {
             let am = s.collector.latest_mem.as_ref();
             let used_pct = am.map(|a| a.used_pct()).unwrap_or(0.0);
-            let title = format!("▣ RAM  {used_pct:.0}%");
+            let title = format!("▣ RAM · Unified Memory  {used_pct:.0}%");
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
@@ -1009,45 +1255,59 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 false,
             );
 
+            let tot_peak = tot_hist.iter().copied().fold(0.0f32, f32::max);
+            let show_gpu_w = m.gpu_power > 0.005;
+            let show_ane_w = m.ane_power > 0.005;
             let denom = total0.max(0.01);
             let avg_of = |xs: &[f32], fallback: f32| if xs.is_empty() { fallback } else { xs.iter().sum::<f32>() / xs.len() as f32 };
             let gpu_hist = h.gpu_power.to_vec();
             let ane_hist = h.ane_power.to_vec();
-            let card_rows = Layout::vertical([
-                Constraint::Length(4),
-                Constraint::Length(4),
-                Constraint::Length(4),
-                Constraint::Min(0),
-            ])
-            .split(v[2]);
-            let cpu_badge = if use_smc_cpu { "SMC PZC0" } else { "SHARE" };
-            metric_box(
-                f,
-                card_rows[0],
-                "CPU",
-                cpu_badge,
-                format!("{cpu_w:.2} W"),
-                format!("avg {:.2} W  peak {:.2} W", avg_of(&cpu_hist, cpu_w), cpu_peak),
-                cpu_w / denom,
-            );
-            metric_box(
-                f,
-                card_rows[1],
-                "GPU",
-                if use_smc_cpu || cpu_missing { "OF SYS" } else { "SHARE" },
-                format!("{:.2} W", m.gpu_power),
-                format!("avg {:.2} W  peak {:.2} W", avg_of(&gpu_hist, m.gpu_power), gpu_hist.iter().copied().fold(0.0f32, f32::max)),
-                m.gpu_power / denom,
-            );
-            metric_box(
-                f,
-                card_rows[2],
-                "ANE",
-                if use_smc_cpu || cpu_missing { "OF SYS" } else { "SHARE" },
-                format!("{:.2} W", m.ane_power),
-                format!("avg {:.2} W  peak {:.2} W", avg_of(&ane_hist, m.ane_power), ane_hist.iter().copied().fold(0.0f32, f32::max)),
-                m.ane_power / denom,
-            );
+
+            let mut cards_data: Vec<(&str, &str, String, String, f32)> = vec![
+                (
+                    "System Power",
+                    if use_smc_cpu || cpu_missing { "SMC PSTR" } else { "TOTAL" },
+                    format!("{total0:.2} W"),
+                    format!("avg {:.2} W  peak {:.2} W", avg_of(&tot_hist, total0), tot_peak),
+                    total0 / max,
+                ),
+                (
+                    "CPU",
+                    if use_smc_cpu { "SMC PZC0" } else { "SHARE" },
+                    format!("{cpu_w:.2} W"),
+                    format!("avg {:.2} W  peak {:.2} W", avg_of(&cpu_hist, cpu_w), cpu_peak),
+                    cpu_w / denom,
+                ),
+            ];
+            if show_gpu_w {
+                let g_peak = gpu_hist.iter().copied().fold(0.0f32, f32::max);
+                cards_data.push((
+                    "GPU",
+                    if use_smc_cpu || cpu_missing { "OF SYS" } else { "SHARE" },
+                    format!("{:.2} W", m.gpu_power),
+                    format!("avg {:.2} W  peak {:.2} W", avg_of(&gpu_hist, m.gpu_power), g_peak),
+                    m.gpu_power / denom,
+                ));
+            }
+            if show_ane_w {
+                let a_peak = ane_hist.iter().copied().fold(0.0f32, f32::max);
+                cards_data.push((
+                    "ANE",
+                    if use_smc_cpu || cpu_missing { "OF SYS" } else { "SHARE" },
+                    format!("{:.2} W", m.ane_power),
+                    format!("avg {:.2} W  peak {:.2} W", avg_of(&ane_hist, m.ane_power), a_peak),
+                    m.ane_power / denom,
+                ));
+            }
+
+            let mut constraints = vec![Constraint::Length(4); cards_data.len()];
+            constraints.push(Constraint::Min(0));
+            let card_rows = Layout::vertical(constraints).split(v[2]);
+            for (i, (title, badge, primary, detail, ratio)) in cards_data.into_iter().enumerate() {
+                if card_rows[i].height >= 4 {
+                    metric_box(f, card_rows[i], title, badge, primary, detail, ratio);
+                }
+            }
         }
         "THERMALS" => {
             let ct0 = m.map(|m| m.temp.cpu_temp_avg).unwrap_or(0.0);
@@ -1062,7 +1322,7 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let ct = m.temp.cpu_temp_avg;
             let gt = m.temp.gpu_temp_avg;
             let fans = &s.fans.fans;
-            let total_rpm: f32 = fans.iter().map(|f| f.actual).sum();
+            let max_rpm: f32 = fans.iter().map(|f| f.actual).fold(0.0, f32::max);
             let sens_line = match &s.fans.temps {
                 Some(t) => {
                     let hs = t
@@ -1110,10 +1370,16 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             );
             let fan_value = if fans.is_empty() {
                 "no fans".to_string()
-            } else if total_rpm < 1.0 {
+            } else if max_rpm < 1.0 {
                 "passive".to_string()
+            } else if fans.len() == 1 {
+                format!("{:.0} RPM", fans[0].actual)
             } else {
-                format!("{total_rpm:.0} RPM")
+                fans.iter()
+                    .map(|f| format!("{:.0}", f.actual))
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+                    + " RPM"
             };
             fan_overview_chart(f, boxes[1], "FANS", fan_value, fans, &s.fans.rpm_hist);
 
@@ -1194,20 +1460,35 @@ pub fn draw(f: &mut Frame, s: &AppState) {
         }
     }
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        if s.processes.filter_mode {
-            " type to filter   Backspace delete   Enter apply   Esc cancel".to_string()
-        } else if s.tab == 0 {
-            format!(" ↑↓←→ focus   Enter open   / processes   +/- {}ms   q quit", s.interval_ms)
-        } else if TABS[s.tab] == "PROCESSES" {
-            " j/k move  / filter  Enter CPU/MEM  Esc back  q quit".to_string()
-        } else if TABS[s.tab] == "THERMALS" {
-            " Esc back   q quit".to_string()
-        } else {
-            format!(" Esc back   1-9 views   +/- {}ms   q quit", s.interval_ms)
-        },
-        Style::new().fg(DIM),
-    )));
+    let footer = if s.processes.filter_mode {
+        Paragraph::new(Line::from(Span::styled(
+            " type to filter   Backspace delete   Enter apply   Esc cancel",
+            Style::new().fg(DIM),
+        )))
+    } else if s.tab == 0 {
+        let load1 = sysinfo::System::load_average().one;
+        let pressure = s
+            .collector
+            .latest_mem
+            .as_ref()
+            .map(|a| a.pressure_str())
+            .unwrap_or("—");
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" load {load1:.2}"), Style::new().fg(DIM)),
+            Span::styled("  ·  pressure ", Style::new().fg(DIM)),
+            Span::styled(pressure, Style::new().fg(pressure_color(pressure))),
+        ]))
+    } else if TABS[s.tab] == "PROCESSES" {
+        Paragraph::new(Line::from(Span::styled(
+            " j/k move   / filter   Enter CPU/MEM   Esc back",
+            Style::new().fg(DIM),
+        )))
+    } else {
+        Paragraph::new(Line::from(Span::styled(
+            " Esc back",
+            Style::new().fg(DIM),
+        )))
+    };
     f.render_widget(footer, rows[2]);
 
     // Model name + LIVE in the empty right side of the footer.

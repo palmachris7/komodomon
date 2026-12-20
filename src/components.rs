@@ -17,17 +17,10 @@ pub fn panel(title: &str) -> Block<'_> {
 /// Same panel, accent border when focused. Title stays on the border either way.
 pub fn panel_focused(title: &str, focused: bool) -> Block<'_> {
     let border = if focused { ACCENT } else { BORDER_NORMAL };
-    let block = Block::bordered()
+    Block::bordered()
         .border_type(BorderType::Plain)
         .border_style(Style::new().fg(border))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(TITLE)));
-    if focused {
-        block.title_top(
-            Line::from(Span::styled(" Enter ▸ ", Style::new().fg(ACCENT))).right_aligned(),
-        )
-    } else {
-        block
-    }
+        .title(Span::styled(format!(" {title} "), Style::new().fg(TITLE)))
 }
 
 #[derive(Clone, Copy)]
@@ -104,73 +97,6 @@ pub fn mini_history(frame: &mut ratatui::Frame, area: Rect, data: &[f32], max: f
         let chart = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
         history(chart, frame.buffer_mut(), data, max, kind);
     }
-}
-
-/// Stacked filled Braille area inside a stat card. Draws 3 continuous layers
-/// bottom-to-top (`layers[0]` at the bottom, `layers[2]` on top) with no gaps
-/// between them so their sum forms a single cohesive graph.
-pub fn stacked_mini_history(
-    frame: &mut ratatui::Frame,
-    area: Rect,
-    layers: [(&[f32], ratatui::style::Color); 3],
-    max: f32,
-) {
-    if area.height < 3 || max <= 0.0 {
-        return;
-    }
-    let inner = panel("").inner(area);
-    if inner.height <= 2 || inner.width == 0 {
-        return;
-    }
-    let chart = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
-    let cw = chart.width as usize;
-    let ch = chart.height as usize;
-    let len = layers[0].0.len().min(layers[1].0.len()).min(layers[2].0.len());
-    if len < 2 || cw == 0 || ch == 0 {
-        return;
-    }
-    let total_dots_y = ch * 4;
-    let cells_to_show = cw.min(len - 1);
-    let cell_offset = cw - cells_to_show;
-    let pair_start = (len - 1) - cells_to_show;
-
-    let mut canvas = crate::widgets::braille::BrailleCanvas::new(chart.width, chart.height);
-    let mut cell_l1 = vec![0.0f32; cw];
-    let mut cell_l2 = vec![0.0f32; cw];
-
-    for i in 0..cells_to_show {
-        let cell_x = cell_offset + i;
-        let mut s1 = 0.0f32;
-        let mut s2 = 0.0f32;
-        for sub in 0..2 {
-            let idx = pair_start + i + sub;
-            let v0 = layers[0].0[idx].max(0.0);
-            let v1 = layers[1].0[idx].max(0.0);
-            let v2 = layers[2].0[idx].max(0.0);
-            let total = (v0 + v1 + v2).clamp(0.0, max);
-            let height_dots = ((total / max * total_dots_y as f32).round() as usize).max(1);
-            let dx = cell_x * 2 + sub;
-            for k in 0..height_dots {
-                canvas.set_dot(dx, total_dots_y - 1 - k);
-            }
-            s1 += v0;
-            s2 += v0 + v1;
-        }
-        cell_l1[cell_x] = (s1 / 2.0) / max;
-        cell_l2[cell_x] = (s2 / 2.0) / max;
-    }
-
-    canvas.paint_cells(|cx, cy| {
-        let y_mid = 1.0 - (cy as f32 + 0.5) / ch.max(1) as f32;
-        if y_mid <= cell_l1[cx] {
-            layers[0].1
-        } else if y_mid <= cell_l2[cx] {
-            layers[1].1
-        } else {
-            layers[2].1
-        }
-    });
-    canvas.render(chart, frame.buffer_mut());
 }
 
 /// Per-core grid, 2 columns. Each row: label + Braille line + %.
