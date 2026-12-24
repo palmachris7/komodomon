@@ -6,9 +6,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Widget};
 
-use crate::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE};
-use crate::theme::{cpu_palette, io_palette, power_palette, temp_palette, usage_color};
-use crate::widgets::{BrailleChart, ChartMode};
+use super::theme::{ACCENT, BORDER_NORMAL, BRIGHT, DIM, HOT, TITLE};
+use super::theme::{cpu_palette, io_palette, power_palette, temp_palette, usage_color};
+use super::widgets::{BrailleChart, ChartMode};
 
 pub fn panel(title: &str) -> Block<'_> {
     panel_focused(title, false)

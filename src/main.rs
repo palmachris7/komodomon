@@ -1,23 +1,14 @@
 mod app;
-mod apple_mem;
-mod apple_soc;
-mod components;
-mod fan;
-mod fans;
-mod metrics;
-mod processes;
-mod smc;
-mod temps;
-mod theme;
+mod sys;
+mod telemetry;
 mod ui;
-mod widgets;
 
 use clap::Parser;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use std::io;
 
-use metrics::MetricsCollector;
+use telemetry::metrics::MetricsCollector;
 
 #[derive(Parser)]
 #[command(name = "komodomon", version, about = "KomodoMon — Apple Silicon monitor")]
@@ -51,7 +42,7 @@ fn main() -> io::Result<()> {
                 std::thread::sleep(dur);
                 sys.refresh_cpu_usage();
                 let cpu = sys.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
-                let ram = apple_mem::read()
+                let ram = sys::memory::read()
                     .map(|a| a.used_pct().clamp(0.0, 100.0).round() as u32)
                     .unwrap_or(0);
                 if last != Some((cpu, ram)) {
@@ -66,7 +57,7 @@ fn main() -> io::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(250));
         sys.refresh_cpu_usage();
         let cpu_pct = sys.global_cpu_usage().clamp(0.0, 100.0);
-        let (ram_pct, ram_used_gb, ram_total_gb) = match apple_mem::read() {
+        let (ram_pct, ram_used_gb, ram_total_gb) = match sys::memory::read() {
             Some(a) => (
                 a.used_pct().clamp(0.0, 100.0),
                 a.used as f64 / 1073741824.0,
@@ -81,7 +72,7 @@ fn main() -> io::Result<()> {
     }
 
     if cli.fan_status {
-        let t = fans::FanTelemetry::new();
+        let t = telemetry::thermal::FanTelemetry::new();
         if !t.available {
             println!("[]");
             return Ok(());
@@ -93,14 +84,14 @@ fn main() -> io::Result<()> {
             }
             out.push_str(&format!(
                 "{{\"id\":{},\"name\":\"{}\",\"actual_rpm\":{:.0},\"target_rpm\":{:.0},\"min_rpm\":{:.0},\"max_rpm\":{:.0},\"mode\":\"{}\"}}",
-                fan.index, fan.name, fan.actual, fan.target, fan.min, fan.max, fans::FanTelemetry::mode_str(fan),
+                fan.index, fan.name, fan.actual, fan.target, fan.min, fan.max, telemetry::thermal::FanTelemetry::mode_str(fan),
             ));
         }
         out.push(']');
         println!("{out}");
         return Ok(());
     }
-    let soc = match apple_soc::SocInfo::detect() {
+    let soc = match sys::soc::SocInfo::detect() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("komodomon requires Apple Silicon: {e}");

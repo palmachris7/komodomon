@@ -7,6 +7,7 @@ pub const WARM: Color = Color::Rgb(235, 203, 139); // nord13
 pub const HOT: Color = Color::Rgb(191, 97, 106); // nord11
 pub const DIM: Color = Color::Rgb(123, 136, 161); // muted nord3+
 pub const BORDER_NORMAL: Color = Color::Rgb(76, 86, 106); // nord3
+pub const SEL_BG: Color = Color::Rgb(67, 76, 94); // nord2
 pub const TITLE: Color = Color::Rgb(136, 192, 208); // nord8
 pub const FROST: Color = Color::Rgb(129, 161, 193); // nord9
 #[allow(dead_code)]

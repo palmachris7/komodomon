@@ -3,7 +3,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::Widget;
 
-use crate::theme::{GradientPalette, GAUGE_BG};
+use crate::ui::theme::{GradientPalette, GAUGE_BG};
 
 const EIGHTHS: [&str; 9] = [
     " ", "\u{258f}", "\u{258e}", "\u{258d}", "\u{258c}", "\u{258b}", "\u{258a}", "\u{2589}",

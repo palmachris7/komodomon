@@ -1,5 +1,5 @@
 // Read-only fan telemetry. Logic from macfan fan.rs.
-use crate::smc::{Smc, SmcError};
+use super::smc::{Smc, SmcError};
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]

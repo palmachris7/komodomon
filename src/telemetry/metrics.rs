@@ -1,5 +1,5 @@
 // Native Apple Silicon sampler (no macmon wrapper, no sudo).
-use crate::apple_soc::{HardwareMetrics, IoReportSampler, SocInfo};
+use crate::sys::soc::{HardwareMetrics, IoReportSampler, SocInfo};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -51,7 +51,7 @@ pub struct SampleData {
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     pub net_ifaces: Vec<(String, f64, f64)>,
-    pub mem: Option<crate::apple_mem::AppleMem>,
+    pub mem: Option<crate::sys::memory::AppleMem>,
 }
 
 pub struct MetricsHistory {
@@ -165,7 +165,7 @@ pub struct MetricsCollector {
     pub history: MetricsHistory,
     pub latest: Option<HardwareMetrics>,
     pub latest_per_core: Vec<f32>,
-    pub latest_mem: Option<crate::apple_mem::AppleMem>,
+    pub latest_mem: Option<crate::sys::memory::AppleMem>,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     rx: mpsc::Receiver<SampleData>,
@@ -240,7 +240,7 @@ impl MetricsCollector {
                     ifaces.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap_or(std::cmp::Ordering::Equal));
                     ifaces.truncate(8);
                     if tx
-                        .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, disk_read_bps, disk_write_bps, net_ifaces: ifaces, mem: crate::apple_mem::read() })
+                        .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, disk_read_bps, disk_write_bps, net_ifaces: ifaces, mem: crate::sys::memory::read() })
                         .is_err()
                     {
                         break;

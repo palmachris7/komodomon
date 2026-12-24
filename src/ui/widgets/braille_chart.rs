@@ -34,9 +34,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
 
-use crate::theme::GradientPalette;
-use crate::widgets::braille::BrailleCanvas;
-use crate::widgets::gradient;
+use crate::ui::theme::GradientPalette;
+use super::braille::BrailleCanvas;
+use super::gradient;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]

@@ -31,7 +31,8 @@ komodomon --version
 ### Keys
 
 - Arrow keys (and `j` / `k`): navigate Overview cards
-- `Enter` or click: open detail view
+- `Enter` or click: open detail view / inspect process in Processes
+- `s`: toggle CPU/MEM sort in Processes
 - `1`–`9`: jump directly to a view (`0` or `Esc`: back to Overview)
 - `/`: filter processes
 - `+` / `-`: adjust refresh interval

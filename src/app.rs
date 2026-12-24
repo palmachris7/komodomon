@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyModifiers, MouseEventKind};
 
-use crate::fans::FanTelemetry;
-use crate::metrics::MetricsCollector;
-use crate::processes::ProcessState;
+use crate::sys::processes::ProcessState;
+use crate::telemetry::metrics::MetricsCollector;
+use crate::telemetry::thermal::FanTelemetry;
 
 pub const TABS: [&str; 9] = [
     "OVERVIEW", "CPU", "GPU", "MEM", "POWER", "NET", "DISK", "THERMALS", "PROCESSES",
@@ -79,6 +79,7 @@ impl AppState {
                                 }
                             } else if mouse.row == 0 {
                                 // Click the breadcrumb to go back.
+                                self.processes.close_inspector();
                                 self.tab = 0;
                             }
                         }
@@ -112,10 +113,14 @@ impl AppState {
                         KeyCode::Char(c @ '1'..='9') => {
                             let i = (c as usize) - ('1' as usize);
                             if i < TABS.len() {
+                                if TABS[i] != "PROCESSES" {
+                                    self.processes.close_inspector();
+                                }
                                 self.tab = i;
                             }
                         }
                         KeyCode::Char('0') => {
+                            self.processes.close_inspector();
                             self.tab = 0;
                         }
                         KeyCode::Right if self.tab == 0 => {
@@ -136,12 +141,17 @@ impl AppState {
                             self.tab = TABS.iter().position(|t| *t == "PROCESSES").unwrap_or(self.tab);
                             self.processes.filter_mode = true;
                         }
+                        KeyCode::Char('s') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.sort_mem = !self.processes.sort_mem;
+                                self.processes.sort_now();
+                            }
+                        }
                         KeyCode::Enter => {
                             if self.tab == 0 {
                                 self.tab = crate::ui::FOCUS_TABS[self.focus.min(crate::ui::FOCUS_TABS.len() - 1)];
                             } else if TABS[self.tab] == "PROCESSES" {
-                                self.processes.sort_mem = !self.processes.sort_mem;
-                                self.processes.sort_now();
+                                self.processes.toggle_inspect_selected();
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
@@ -171,7 +181,9 @@ impl AppState {
                             }
                         }
                         KeyCode::Esc => {
-                            if self.tab != 0 {
+                            if TABS[self.tab] == "PROCESSES" && self.processes.is_inspecting() {
+                                self.processes.close_inspector();
+                            } else if self.tab != 0 {
                                 self.tab = 0;
                             } else {
                                 self.processes.filter.clear();

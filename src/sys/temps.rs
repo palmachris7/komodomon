@@ -1,4 +1,4 @@
-use crate::smc::Smc;
+use super::smc::Smc;
 
 #[derive(Clone)]
 pub struct Temps {

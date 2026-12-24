@@ -5,9 +5,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::fan::{self, Fan, FanMode};
-use crate::smc::Smc;
-use crate::temps::Temps;
+use crate::sys::fans::{self, Fan, FanMode};
+use crate::sys::smc::Smc;
+use crate::sys::temps::Temps;
 
 struct FanSnapshot {
     available: bool,
@@ -73,7 +73,7 @@ impl FanTelemetry {
             interval_ms: None,
         };
         if let Some(smc) = smc {
-            let fans = fan::discover(&smc).unwrap_or_default();
+            let fans = fans::discover(&smc).unwrap_or_default();
             let temps = Temps::discover(&smc);
             t.cpu_power_smc = read_cpu_power_smc(&smc);
             t.sys_power_smc = read_sys_power_smc(&smc);
@@ -156,7 +156,7 @@ impl FanTelemetry {
     fn poll_sync(&mut self) {
         let Some(smc) = &self.smc else { return };
         for fan in &mut self.fans {
-            fan::refresh(smc, fan);
+            fans::refresh(smc, fan);
         }
         if self.last_temps.elapsed() >= Duration::from_secs(5) {
             if let Some(temps) = self.temps.as_mut() {
