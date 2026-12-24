@@ -1,6 +1,6 @@
 [package]
 name = "komodomon"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "KomodoMon — Apple Silicon performance, thermal, power, and fan monitoring in Rust."
 license = "MIT"
@@ -9,6 +9,5 @@ license = "MIT"
 ratatui = "0.30"
 crossterm = "0.29"
 clap = { version = "4", features = ["derive"] }
-macmon = "0.7"
 sysinfo = "0.35"
 libc = "0.2"

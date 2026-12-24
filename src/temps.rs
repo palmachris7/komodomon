@@ -4,6 +4,8 @@ use crate::smc::Smc;
 pub struct Temps {
     keys: Vec<String>,
     pub avg: f32,
+    pub cpu_avg: f32,
+    pub gpu_avg: f32,
     pub hottest: Option<(String, f32)>,
 }
 
@@ -31,6 +33,8 @@ impl Temps {
         let mut temps = Temps {
             keys,
             avg: 0.0,
+            cpu_avg: 0.0,
+            gpu_avg: 0.0,
             hottest: None,
         };
         temps.refresh(smc);
@@ -44,6 +48,10 @@ impl Temps {
     pub fn refresh(&mut self, smc: &Smc) {
         let mut sum = 0.0f32;
         let mut n = 0usize;
+        let mut cpu_sum = 0.0f32;
+        let mut cpu_n = 0usize;
+        let mut gpu_sum = 0.0f32;
+        let mut gpu_n = 0usize;
         let mut hottest: Option<(String, f32)> = None;
         for k in &self.keys {
             let Some(t) = smc.read(k).ok().and_then(|v| v.as_f32()) else {
@@ -54,11 +62,28 @@ impl Temps {
             }
             sum += t;
             n += 1;
+            if k.starts_with("Tp") || k.starts_with("Te") || k.starts_with("Ts") {
+                cpu_sum += t;
+                cpu_n += 1;
+            } else if k.starts_with("Tg") {
+                gpu_sum += t;
+                gpu_n += 1;
+            }
             if hottest.as_ref().is_none_or(|(_, h)| t > *h) {
                 hottest = Some((k.clone(), t));
             }
         }
         self.avg = if n > 0 { sum / n as f32 } else { 0.0 };
+        self.cpu_avg = if cpu_n > 0 {
+            cpu_sum / cpu_n as f32
+        } else {
+            self.avg
+        };
+        self.gpu_avg = if gpu_n > 0 {
+            gpu_sum / gpu_n as f32
+        } else {
+            self.cpu_avg
+        };
         self.hottest = hottest;
     }
 }

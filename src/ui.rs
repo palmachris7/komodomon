@@ -187,7 +187,7 @@ fn pressure_color(pressure: &str) -> ratatui::style::Color {
     }
 }
 
-fn resolve_power(m: &macmon::Metrics, smc_cpu: Option<f32>) -> (f32, f32, bool, bool) {
+fn resolve_power(m: &crate::apple_soc::HardwareMetrics, smc_cpu: Option<f32>) -> (f32, f32, bool, bool) {
     let use_smc_cpu = m.cpu_power <= 0.001 && smc_cpu.is_some();
     let cpu_w = if use_smc_cpu {
         smc_cpu.unwrap_or(0.0)
@@ -773,8 +773,8 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                 }
                 None => {
                     components::stat(f, cards[2], "▣ RAM",
-                        format!("{:.1} / {:.1} GB", m.memory.ram_usage as f64 / GIB, m.memory.ram_total as f64 / GIB),
-                        format!("swap {:.1} GB", m.memory.swap_usage as f64 / GIB), s.focus == 2);
+                        "—".to_string(),
+                        "RAM unavailable".to_string(), s.focus == 2);
                     components::mini_history(f, cards[2], &h.ram_pct.to_vec(), 100.0, HistoryKind::Usage);
                 }
             }
@@ -1110,10 +1110,10 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             let b = components::panel(&title);
             let inner = b.inner(area);
             f.render_widget(b, area);
-            let Some(m) = m else {
+            if m.is_none() {
                 f.render_widget(Paragraph::new("waiting for sampler…"), inner);
                 return;
-            };
+            }
             let gb = |bytes: u64| bytes as f64 / GIB;
             let v = detail_sections(inner);
             let pressure = am.map(|a| a.pressure_str()).unwrap_or("—");
@@ -1184,18 +1184,18 @@ pub fn draw(f: &mut Frame, s: &AppState) {
                     card_rows[0],
                     "RAM",
                     "",
-                    format!("{:.2} / {:.2} GB", gb(m.memory.ram_usage), gb(m.memory.ram_total)),
-                    "Apple memory breakdown unavailable".into(),
-                    m.memory.ram_usage as f32 / m.memory.ram_total.max(1) as f32,
+                    "—".into(),
+                    "RAM unavailable".into(),
+                    0.0,
                 );
                 metric_box(
                     f,
                     card_rows[1],
                     "Swap",
                     "VM",
-                    format!("{:.2} / {:.2} GB", gb(m.memory.swap_usage), gb(m.memory.swap_total)),
+                    "—".into(),
                     String::new(),
-                    m.memory.swap_usage as f32 / m.memory.swap_total.max(1) as f32,
+                    0.0,
                 );
             }
         }

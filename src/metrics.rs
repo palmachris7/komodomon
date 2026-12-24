@@ -1,6 +1,5 @@
-// Phase 2: macmon-only sampler (no sudo). Logic adapted from
-// sources/basitop/src/metrics.rs; UI stays our own.
-use macmon::Metrics;
+// Native Apple Silicon sampler (no macmon wrapper, no sudo).
+use crate::apple_soc::{HardwareMetrics, IoReportSampler, SocInfo};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -45,7 +44,7 @@ impl<T: Clone + Default> RingBuffer<T> {
 }
 
 pub struct SampleData {
-    pub metrics: Metrics,
+    pub metrics: HardwareMetrics,
     pub per_core: Vec<f32>,
     pub net_rx_bps: f64,
     pub net_tx_bps: f64,
@@ -130,13 +129,7 @@ impl MetricsHistory {
             m.all_power
         };
         self.total_power.push(total_p);
-        let ram = match &s.mem {
-            Some(a) => a.used_pct(),
-            None if m.memory.ram_total > 0 => {
-                m.memory.ram_usage as f32 / m.memory.ram_total as f32 * 100.0
-            }
-            None => 0.0,
-        };
+        let ram = s.mem.as_ref().map(|a| a.used_pct()).unwrap_or(0.0);
         self.ram_pct.push(ram);
         let app = match &s.mem {
             Some(a) if a.total > 0 => a.app as f32 / a.total as f32 * 100.0,
@@ -170,7 +163,7 @@ impl MetricsHistory {
 
 pub struct MetricsCollector {
     pub history: MetricsHistory,
-    pub latest: Option<Metrics>,
+    pub latest: Option<HardwareMetrics>,
     pub latest_per_core: Vec<f32>,
     pub latest_mem: Option<crate::apple_mem::AppleMem>,
     pub disk_read_bps: f64,
@@ -181,17 +174,17 @@ pub struct MetricsCollector {
 }
 
 impl MetricsCollector {
-    pub fn new(cap: usize, sample_ms: u32) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(cap: usize, sample_ms: u32, soc: SocInfo) -> Result<Self, Box<dyn std::error::Error>> {
         let running = Arc::new(AtomicBool::new(true));
         let rc = running.clone();
         let interval = Arc::new(AtomicU32::new(sample_ms.max(250)));
         let ic = interval.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut sampler = match macmon::Sampler::new() {
+            let mut sampler = match IoReportSampler::new() {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("sampler init failed: {e}");
+                    eprintln!("ioreport init failed: {e}");
                     return;
                 }
             };
@@ -210,50 +203,48 @@ impl MetricsCollector {
             let mut prev_t = Instant::now();
             while rc.load(Ordering::Relaxed) {
                 let dur = ic.load(Ordering::Relaxed).max(250);
-                match sampler.get_metrics(dur) {
-                    Ok(m) => {
-                        let now = Instant::now();
-                        let secs = now.duration_since(prev_t).as_secs_f64().max(0.05);
-                        prev_t = now;
-                        sys.refresh_cpu_usage();
-                        let per_core =
-                            sys.cpus().iter().map(|c| c.cpu_usage()).collect();
-                        nets.refresh(true);
-                        let cur_rx: u64 = nets.values().map(|d| d.total_received()).sum();
-                        let cur_tx: u64 = nets.values().map(|d| d.total_transmitted()).sum();
-                        let rx_bps = cur_rx.saturating_sub(prev_rx) as f64 / secs;
-                        let tx_bps = cur_tx.saturating_sub(prev_tx) as f64 / secs;
-                        prev_rx = cur_rx;
-                        prev_tx = cur_tx;
-                        disks.refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_io_usage());
-                        // APFS on macOS mounts `/` and `/System/Volumes/Data` as separate
-                        // entries for the same physical disk; deduplicate by (name, size).
-                        let mut seen_disks: Vec<(&std::ffi::OsStr, u64)> = Vec::new();
-                        let (disk_read_bps, disk_write_bps) = disks.iter().fold((0.0, 0.0), |(read, write), disk| {
-                            let key = (disk.name(), disk.total_space());
-                            if seen_disks.contains(&key) {
-                                return (read, write);
-                            }
-                            seen_disks.push(key);
-                            let usage = disk.usage();
-                            (read + usage.read_bytes as f64 / secs, write + usage.written_bytes as f64 / secs)
-                        });
-                        let mut ifaces: Vec<(String, f64, f64)> = nets
-                            .iter()
-                            .map(|(name, d)| {
-                                (name.clone(), d.received() as f64 / secs, d.transmitted() as f64 / secs)
-                            })
-                            .collect();
-                        ifaces.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap_or(std::cmp::Ordering::Equal));
-                        ifaces.truncate(8);
-                        if tx
-                            .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, disk_read_bps, disk_write_bps, net_ifaces: ifaces, mem: crate::apple_mem::read() })
-                            .is_err()
-                        {
-                            break;
+                let m = sampler.sample(&soc, dur as u64);
+                {
+                    let now = Instant::now();
+                    let secs = now.duration_since(prev_t).as_secs_f64().max(0.05);
+                    prev_t = now;
+                    sys.refresh_cpu_usage();
+                    let per_core =
+                        sys.cpus().iter().map(|c| c.cpu_usage()).collect();
+                    nets.refresh(true);
+                    let cur_rx: u64 = nets.values().map(|d| d.total_received()).sum();
+                    let cur_tx: u64 = nets.values().map(|d| d.total_transmitted()).sum();
+                    let rx_bps = cur_rx.saturating_sub(prev_rx) as f64 / secs;
+                    let tx_bps = cur_tx.saturating_sub(prev_tx) as f64 / secs;
+                    prev_rx = cur_rx;
+                    prev_tx = cur_tx;
+                    disks.refresh_specifics(false, sysinfo::DiskRefreshKind::nothing().with_io_usage());
+                    // APFS on macOS mounts `/` and `/System/Volumes/Data` as separate
+                    // entries for the same physical disk; deduplicate by (name, size).
+                    let mut seen_disks: Vec<(&std::ffi::OsStr, u64)> = Vec::new();
+                    let (disk_read_bps, disk_write_bps) = disks.iter().fold((0.0, 0.0), |(read, write), disk| {
+                        let key = (disk.name(), disk.total_space());
+                        if seen_disks.contains(&key) {
+                            return (read, write);
                         }
+                        seen_disks.push(key);
+                        let usage = disk.usage();
+                        (read + usage.read_bytes as f64 / secs, write + usage.written_bytes as f64 / secs)
+                    });
+                    let mut ifaces: Vec<(String, f64, f64)> = nets
+                        .iter()
+                        .map(|(name, d)| {
+                            (name.clone(), d.received() as f64 / secs, d.transmitted() as f64 / secs)
+                        })
+                        .collect();
+                    ifaces.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap_or(std::cmp::Ordering::Equal));
+                    ifaces.truncate(8);
+                    if tx
+                        .send(SampleData { metrics: m, per_core, net_rx_bps: rx_bps, net_tx_bps: tx_bps, disk_read_bps, disk_write_bps, net_ifaces: ifaces, mem: crate::apple_mem::read() })
+                        .is_err()
+                    {
+                        break;
                     }
-                    Err(_) => thread::sleep(std::time::Duration::from_millis(100)),
                 }
             }
         });
@@ -272,8 +263,11 @@ impl MetricsCollector {
     pub fn set_sample_interval(&self, ms: u32) {
         self.interval_ms.store(ms.max(250), Ordering::Relaxed);
     }
-    pub fn poll(&mut self) {
-        while let Ok(s) = self.rx.try_recv() {
+    pub fn poll(&mut self, sys_power_smc: Option<f32>, cpu_temp: f32, gpu_temp: f32) {
+        while let Ok(mut s) = self.rx.try_recv() {
+            s.metrics.sys_power = sys_power_smc.unwrap_or(0.0).max(s.metrics.all_power);
+            s.metrics.temp.cpu_temp_avg = cpu_temp;
+            s.metrics.temp.gpu_temp_avg = gpu_temp;
             self.history.update(&s);
             self.latest = Some(s.metrics);
             self.latest_per_core = s.per_core;

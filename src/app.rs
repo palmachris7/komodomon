@@ -182,8 +182,14 @@ impl AppState {
                     }
             }
             if last.elapsed() >= tick {
-                self.collector.poll();
                 self.fans.poll();
+                let (cpu_temp, gpu_temp) = self
+                    .fans
+                    .temps
+                    .as_ref()
+                    .map(|t| (t.cpu_avg, t.gpu_avg))
+                    .unwrap_or((0.0, 0.0));
+                self.collector.poll(self.fans.sys_power_smc, cpu_temp, gpu_temp);
                 self.processes.set_interval(self.proc_interval_ms());
                 self.processes.poll();
                 last = Instant::now();
@@ -206,7 +212,7 @@ impl AppState {
     fn proc_interval_ms(&self) -> u64 {
         match TABS[self.tab] {
             "PROCESSES" => self.interval_ms.max(500),
-            "OVERVIEW" => (self.interval_ms * 2).max(1000),
+            "OVERVIEW" => (self.interval_ms * 3).max(2500),
             _ => (self.interval_ms * 5).max(2500),
         }
     }

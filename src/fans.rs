@@ -14,6 +14,7 @@ struct FanSnapshot {
     fans: Vec<Fan>,
     temps: Option<Temps>,
     cpu_power_smc: Option<f32>,
+    sys_power_smc: Option<f32>,
 }
 
 pub struct FanTelemetry {
@@ -24,6 +25,8 @@ pub struct FanTelemetry {
     /// Fallback CPU package power from SMC (`PZC0`, Watts) when IOReport
     /// leaves CPU Energy at 0.00 W (common on M4 without sudo powermetrics).
     pub cpu_power_smc: Option<f32>,
+    /// System total power from SMC (`PSTR`, Watts), unified in the single SMC reader.
+    pub sys_power_smc: Option<f32>,
     pub cpu_power_hist: Vec<f32>,
     pub available: bool,
     last_temps: Instant,
@@ -37,6 +40,13 @@ fn read_cpu_power_smc(smc: &Smc) -> Option<f32> {
         .ok()
         .and_then(|v| v.as_f32())
         .filter(|w| w.is_finite() && (0.0..=200.0).contains(w))
+}
+
+fn read_sys_power_smc(smc: &Smc) -> Option<f32> {
+    smc.read("PSTR")
+        .ok()
+        .and_then(|v| v.as_f32())
+        .filter(|w| w.is_finite() && (0.0..=300.0).contains(w))
 }
 
 impl Default for FanTelemetry {
@@ -54,6 +64,7 @@ impl FanTelemetry {
             temps: None,
             rpm_hist: Vec::new(),
             cpu_power_smc: None,
+            sys_power_smc: None,
             cpu_power_hist: Vec::new(),
             available: false,
             last_temps: Instant::now(),
@@ -65,6 +76,7 @@ impl FanTelemetry {
             let fans = fan::discover(&smc).unwrap_or_default();
             let temps = Temps::discover(&smc);
             t.cpu_power_smc = read_cpu_power_smc(&smc);
+            t.sys_power_smc = read_sys_power_smc(&smc);
             t.rpm_hist = vec![Vec::new(); fans.len()];
             t.fans = fans;
             t.temps = Some(temps);
@@ -89,6 +101,7 @@ impl FanTelemetry {
                     fans: inner.fans.clone(),
                     temps: inner.temps.clone(),
                     cpu_power_smc: inner.cpu_power_smc,
+                    sys_power_smc: inner.sys_power_smc,
                 })
                 .is_ok()
             };
@@ -118,6 +131,7 @@ impl FanTelemetry {
             temps: None,
             rpm_hist: Vec::new(),
             cpu_power_smc: None,
+            sys_power_smc: None,
             cpu_power_hist: Vec::new(),
             available: false,
             last_temps: Instant::now(),
@@ -151,6 +165,7 @@ impl FanTelemetry {
             self.last_temps = Instant::now();
         }
         self.cpu_power_smc = read_cpu_power_smc(smc);
+        self.sys_power_smc = read_sys_power_smc(smc);
     }
 
     pub fn poll(&mut self) {
@@ -177,6 +192,7 @@ impl FanTelemetry {
                 self.fans = snap.fans;
                 self.temps = snap.temps;
                 self.cpu_power_smc = snap.cpu_power_smc;
+                self.sys_power_smc = snap.sys_power_smc;
             }
             return;
         }

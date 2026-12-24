@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::fmt;
 use std::mem::size_of;
 
@@ -9,7 +9,7 @@ type MachPort = u32;
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
-    fn IOServiceMatching(name: *const u8) -> *mut c_void;
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
     fn IOServiceGetMatchingService(master_port: MachPort, matching: *mut c_void) -> MachPort;
     fn IOServiceOpen(
         service: MachPort,
@@ -194,7 +194,7 @@ pub struct Smc {
 
 impl Smc {
     pub fn open() -> Result<Self, SmcError> {
-        let matching = unsafe { IOServiceMatching(c"AppleSMC".as_ptr() as *const u8) };
+        let matching = unsafe { IOServiceMatching(c"AppleSMC".as_ptr()) };
         if matching.is_null() {
             return Err(SmcError::ServiceNotFound);
         }

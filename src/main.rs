@@ -1,5 +1,6 @@
 mod app;
 mod apple_mem;
+mod apple_soc;
 mod components;
 mod fan;
 mod fans;
@@ -99,7 +100,7 @@ fn main() -> io::Result<()> {
         println!("{out}");
         return Ok(());
     }
-    let soc = match macmon::SocInfo::new() {
+    let soc = match apple_soc::SocInfo::detect() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("komodomon requires Apple Silicon: {e}");
@@ -107,7 +108,7 @@ fn main() -> io::Result<()> {
         }
     };
     let sample_ms = cli.interval.saturating_sub(50).max(250) as u32;
-    let collector = match MetricsCollector::new(256, sample_ms) {
+    let collector = match MetricsCollector::new(256, sample_ms, soc.clone()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("metrics init failed: {e}");
