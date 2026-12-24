@@ -198,7 +198,7 @@ impl AppState {
     fn set_interval_ms(&mut self, ms: u64) {
         self.interval_ms = ms;
         self.collector
-            .set_sample_interval((ms / 2).max(250) as u32);
+            .set_sample_interval(ms.saturating_sub(50).max(250) as u32);
         self.fans.set_interval(ms);
         self.processes.set_interval(self.proc_interval_ms());
     }

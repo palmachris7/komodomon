@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::fan::{self, Fan, FanMode};
 use crate::smc::Smc;
@@ -26,6 +26,7 @@ pub struct FanTelemetry {
     pub cpu_power_smc: Option<f32>,
     pub cpu_power_hist: Vec<f32>,
     pub available: bool,
+    last_temps: Instant,
     rx: Option<mpsc::Receiver<FanSnapshot>>,
     running: Option<Arc<AtomicBool>>,
     interval_ms: Option<Arc<AtomicU64>>,
@@ -55,6 +56,7 @@ impl FanTelemetry {
             cpu_power_smc: None,
             cpu_power_hist: Vec::new(),
             available: false,
+            last_temps: Instant::now(),
             rx: None,
             running: None,
             interval_ms: None,
@@ -118,6 +120,7 @@ impl FanTelemetry {
             cpu_power_smc: None,
             cpu_power_hist: Vec::new(),
             available: false,
+            last_temps: Instant::now(),
             rx: Some(rx),
             running: Some(running),
             interval_ms: Some(interval),
@@ -141,8 +144,11 @@ impl FanTelemetry {
         for fan in &mut self.fans {
             fan::refresh(smc, fan);
         }
-        if let (Some(temps), Some(smc)) = (self.temps.as_mut(), self.smc.as_ref()) {
-            temps.refresh(smc);
+        if self.last_temps.elapsed() >= Duration::from_secs(5) {
+            if let Some(temps) = self.temps.as_mut() {
+                temps.refresh(smc);
+            }
+            self.last_temps = Instant::now();
         }
         self.cpu_power_smc = read_cpu_power_smc(smc);
     }

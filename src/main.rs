@@ -40,26 +40,16 @@ fn main() -> io::Result<()> {
 
     if cli.bar {
         use std::io::Write;
-        let mut sampler = match macmon::Sampler::new() {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("sampler init failed: {e}");
-                std::process::exit(1);
-            }
-        };
-        let dur = cli.interval.max(250) as u32;
+        let mut sys = sysinfo::System::new();
+        sys.refresh_cpu_usage();
         if cli.watch {
+            let dur = std::time::Duration::from_millis(cli.interval.max(250));
             let mut stdout = io::stdout().lock();
             let mut last: Option<(u32, u32)> = None;
             loop {
-                let m = match sampler.get_metrics(dur) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        std::thread::sleep(std::time::Duration::from_millis(dur as u64));
-                        continue;
-                    }
-                };
-                let cpu = (m.cpu_usage_pct * 100.0).clamp(0.0, 100.0).round() as u32;
+                std::thread::sleep(dur);
+                sys.refresh_cpu_usage();
+                let cpu = sys.global_cpu_usage().clamp(0.0, 100.0).round() as u32;
                 let ram = apple_mem::read()
                     .map(|a| a.used_pct().clamp(0.0, 100.0).round() as u32)
                     .unwrap_or(0);
@@ -72,14 +62,9 @@ fn main() -> io::Result<()> {
             }
             return Ok(());
         }
-        let m = match sampler.get_metrics(250) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("metrics read failed: {e}");
-                std::process::exit(1);
-            }
-        };
-        let cpu_pct = (m.cpu_usage_pct * 100.0).clamp(0.0, 100.0);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        sys.refresh_cpu_usage();
+        let cpu_pct = sys.global_cpu_usage().clamp(0.0, 100.0);
         let (ram_pct, ram_used_gb, ram_total_gb) = match apple_mem::read() {
             Some(a) => (
                 a.used_pct().clamp(0.0, 100.0),
@@ -121,7 +106,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
     };
-    let sample_ms = ((cli.interval / 2).max(250)) as u32;
+    let sample_ms = cli.interval.saturating_sub(50).max(250) as u32;
     let collector = match MetricsCollector::new(256, sample_ms) {
         Ok(c) => c,
         Err(e) => {

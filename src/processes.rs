@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Clone)]
 pub struct ProcInfo {
@@ -35,8 +35,9 @@ impl ProcessState {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut sys = System::new();
+            let proc_kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
             // First refresh establishes CPU baselines (deltas read 0); subsequent ticks show real %.
-            sys.refresh_processes(ProcessesToUpdate::All, true);
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, proc_kind);
             while rc.load(Ordering::Relaxed) {
                 let sleep_ms = ic.load(Ordering::Relaxed).max(500);
                 let mut waited = 0u64;
@@ -48,7 +49,7 @@ impl ProcessState {
                 if !rc.load(Ordering::Relaxed) {
                     break;
                 }
-                sys.refresh_processes(ProcessesToUpdate::All, true);
+                sys.refresh_processes_specifics(ProcessesToUpdate::All, true, proc_kind);
                 let v: Vec<ProcInfo> = sys
                     .processes()
                     .iter()
