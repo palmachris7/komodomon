@@ -29,17 +29,22 @@ jobs:
     steps:
       - name: Update Homebrew tap formula
         env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           TAG: ${{ github.ref_name }}
           ARM_SHA: ${{ needs.build.outputs.arm_sha }}
         run: |
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew tap update."
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY secret is not set; skipping Homebrew tap update."
             exit 0
           fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_key -o IdentitiesOnly=yes"
           SRC_URL="https://github.com/palmachris7/komodomon/archive/refs/tags/${TAG}.tar.gz"
           SRC_SHA="$(curl -fsSL "$SRC_URL" | sha256sum | awk '{print $1}')"
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/palmachris7/homebrew-tap.git" tap
+          git clone git@github.com:palmachris7/homebrew-tap.git tap
           cd tap
           cat > Formula/komodomon.rb <<EOF
           class Komodomon < Formula
