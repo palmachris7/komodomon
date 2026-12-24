@@ -55,7 +55,7 @@ cargo test
 
 git add Cargo.toml Cargo.lock
 git commit -m "release: ${TAG}"
-git tag "$TAG"
+git tag -a "$TAG" -m "release: ${TAG}"
 git push origin main --follow-tags
 
 echo
