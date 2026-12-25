@@ -140,12 +140,29 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             Span::styled(pressure, Style::new().fg(pressure_color(pressure))),
         ]))
     } else if TABS[s.tab] == "PROCESSES" {
-        let hint = if s.processes.is_inspecting() {
-            " j/k move   Enter switch/close   s CPU/MEM   / filter   Esc close"
+        if let Some((pid, ref name)) = s.processes.confirm_kill {
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!(" Kill {name} ({pid})?   "),
+                    Style::new().fg(WARM).bold(),
+                ),
+                Span::styled("[y] SIGTERM   ", Style::new().fg(BRIGHT)),
+                Span::styled("[K] SIGKILL   ", Style::new().fg(HOT)),
+                Span::styled("[n/Esc] cancel", Style::new().fg(DIM)),
+            ]))
+        } else if let Some((msg, is_err)) = s.processes.active_notice() {
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {msg}"),
+                Style::new().fg(if is_err { WARM } else { COOL }),
+            )))
         } else {
-            " j/k move   Enter inspect   s CPU/MEM   / filter   Esc back"
-        };
-        Paragraph::new(Line::from(Span::styled(hint, Style::new().fg(DIM))))
+            let hint = if s.processes.is_inspecting() {
+                " ↑↓/scroll   Enter close   x kill   c copy   o finder   s sort   / filter"
+            } else {
+                " ↑↓/scroll   Enter inspect   x kill   c copy   o finder   s sort   / filter"
+            };
+            Paragraph::new(Line::from(Span::styled(hint, Style::new().fg(DIM))))
+        }
     } else {
         Paragraph::new(Line::from(Span::styled(
             " Esc back",

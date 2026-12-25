@@ -30,8 +30,12 @@ komodomon --version
 
 ### Keys
 
-- Arrow keys (and `j` / `k`): navigate Overview cards
-- `Enter` or click: open detail view / inspect process in Processes
+- Arrow keys (and `j` / `k`): navigate Overview cards and Processes (`PageUp` / `PageDown` jump)
+- Mouse scroll & click: scroll Processes, select/inspect rows, sort `CPU%`/`MEM` headers
+- `Enter` or click: open detail view / inspect process in Processes (`CMD`, `EXE`, `CWD`)
+- `x`: kill selected process (with `[y]` `SIGTERM` / `[K]` `SIGKILL` confirmation)
+- `c`: copy selected process command to clipboard
+- `o`: reveal selected process executable in Finder
 - `s`: toggle CPU/MEM sort in Processes
 - `1`–`9`: jump directly to a view (`0` or `Esc`: back to Overview)
 - `/`: filter processes

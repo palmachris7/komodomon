@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Paragraph, Widget};
 
 use crate::app::{AppState, TABS};
 use crate::sys::fans::Fan;
-use crate::sys::processes::ProcDetail;
+use crate::sys::processes::{ProcDetail, shorten_home};
 use crate::telemetry::thermal::FanTelemetry;
 use super::components::{self, HistoryKind};
 use super::overview::fan_overview_chart;
@@ -168,9 +168,21 @@ fn draw_process_inspector(
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("IO/R ", Style::new().fg(DIM)),
-                Span::styled(fmt_bytes_total(detail.io_read_bytes), Style::new().fg(BRIGHT)),
+                Span::styled(
+                    detail
+                        .io_read_bytes
+                        .map(fmt_bytes_total)
+                        .unwrap_or_else(|| "—".to_string()),
+                    Style::new().fg(BRIGHT),
+                ),
                 Span::styled("   IO/W ", Style::new().fg(DIM)),
-                Span::styled(fmt_bytes_total(detail.io_write_bytes), Style::new().fg(BRIGHT)),
+                Span::styled(
+                    detail
+                        .io_write_bytes
+                        .map(fmt_bytes_total)
+                        .unwrap_or_else(|| "—".to_string()),
+                    Style::new().fg(BRIGHT),
+                ),
                 Span::styled("   Parent ", Style::new().fg(DIM)),
                 Span::styled(truncate_ellipsis(&detail.parent_name, 16), Style::new().fg(BRIGHT)),
                 Span::styled("   User ", Style::new().fg(DIM)),
@@ -179,7 +191,7 @@ fn draw_process_inspector(
             Rect::new(right.x, right.y + 1, right.width, 1),
         );
     }
-    if rh >= 4 {
+    if rh >= 3 {
         let mem_pct = if total_ram > 0 {
             (detail.mem_bytes as f64 / total_ram as f64 * 100.0) as f32
         } else {
@@ -196,26 +208,62 @@ fn draw_process_inspector(
         ));
         f.render_widget(
             Paragraph::new(Line::from(mem_spans)),
-            Rect::new(right.x, right.y + 3, right.width, 1),
+            Rect::new(right.x, right.y + 2, right.width, 1),
         );
     }
-    if rh >= 5 {
-        let cmd_w = (right.width as usize).saturating_sub(4);
+    if rh >= 4 {
+        let val_w = (right.width as usize).saturating_sub(4);
         let cmd_chars: Vec<char> = detail.full_cmd.chars().collect();
-        let line1: String = cmd_chars.iter().take(cmd_w).collect();
+        let line1: String = cmd_chars.iter().take(val_w).collect();
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("CMD ", Style::new().fg(DIM)),
                 Span::styled(line1, Style::new().fg(DIM)),
             ])),
-            Rect::new(right.x, right.y + 4, right.width, 1),
+            Rect::new(right.x, right.y + 3, right.width, 1),
         );
-        if rh >= 6 && cmd_chars.len() > cmd_w {
-            let rest: String = cmd_chars.iter().skip(cmd_w).collect();
+        let show_exe = detail
+            .exe_path
+            .as_deref()
+            .filter(|exe| !exe.is_empty() && !detail.full_cmd.starts_with(exe));
+        let cwd_text = detail.cwd.as_deref().unwrap_or("—");
+        let mut cwd_rendered = false;
+        if rh >= 5 {
+            if let Some(exe) = show_exe {
+                let home = std::env::var("HOME").ok();
+                let exe_disp = truncate_ellipsis(&shorten_home(exe, home.as_deref()), val_w);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("EXE ", Style::new().fg(DIM)),
+                        Span::styled(exe_disp, Style::new().fg(DIM)),
+                    ])),
+                    Rect::new(right.x, right.y + 4, right.width, 1),
+                );
+            } else if cmd_chars.len() > val_w {
+                let rest: String = cmd_chars.iter().skip(val_w).collect();
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("    ", Style::new().fg(DIM)),
+                        Span::styled(truncate_ellipsis(&rest, val_w), Style::new().fg(DIM)),
+                    ])),
+                    Rect::new(right.x, right.y + 4, right.width, 1),
+                );
+            } else {
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled("CWD ", Style::new().fg(DIM)),
+                        Span::styled(truncate_ellipsis(cwd_text, val_w), Style::new().fg(FROST)),
+                    ])),
+                    Rect::new(right.x, right.y + 4, right.width, 1),
+                );
+                cwd_rendered = true;
+            }
+        }
+        if rh >= 6 && !cwd_rendered {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("    ", Style::new().fg(DIM)),
-                    Span::styled(truncate_ellipsis(&rest, cmd_w), Style::new().fg(DIM)),
+                    Span::styled("CWD ", Style::new().fg(DIM)),
+                    Span::styled(truncate_ellipsis(cwd_text, val_w), Style::new().fg(FROST)),
                 ])),
                 Rect::new(right.x, right.y + 5, right.width, 1),
             );
@@ -1098,6 +1146,13 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             let name_w = table_w
                 .saturating_sub(27 + user_w + time_w + spark_w)
                 .max(6);
+            s.processes
+                .table_rect
+                .set(Rect::new(inner.x, inner.y, table_w as u16, inner.height));
+            let cpu_x = inner.x
+                + (1 + 6 + 2 + name_w + user_w + time_w + spark_w + 2) as u16;
+            s.processes.cpu_col_x.set(cpu_x);
+            s.processes.mem_col_x.set(cpu_x + 9);
 
             let mut hdr = vec![
                 Span::styled(format!(" {:>6}  ", "PID"), Style::new().fg(DIM)),

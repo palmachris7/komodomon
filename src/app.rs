@@ -68,24 +68,98 @@ impl AppState {
             if event::poll(timeout)?
                 && let event = event::read()? {
                     if let Event::Mouse(mouse) = event {
-                        if matches!(mouse.kind, MouseEventKind::Down(crossterm::event::MouseButton::Left)) {
-                            let size = t.size()?;
-                            let content = content_rect(size, self.tab);
-                            if self.tab == 0 {
+                        if self.tab == 0 {
+                            if matches!(
+                                mouse.kind,
+                                MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                            ) {
+                                let size = t.size()?;
+                                let content = content_rect(size, self.tab);
                                 let show_gpu = crate::ui::gpu_active(self);
-                                if let Some(cell) = crate::ui::focus_at(mouse.column, mouse.row, content, show_gpu) {
+                                if let Some(cell) =
+                                    crate::ui::focus_at(mouse.column, mouse.row, content, show_gpu)
+                                {
                                     self.focus = cell;
                                     self.tab = crate::ui::FOCUS_TABS[cell];
                                 }
-                            } else if mouse.row == 0 {
-                                // Click the breadcrumb to go back.
-                                self.processes.close_inspector();
-                                self.tab = 0;
                             }
+                        } else if TABS[self.tab] == "PROCESSES" && !self.processes.filter_mode {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => {
+                                    self.processes.cancel_kill();
+                                    self.processes.move_sel(-3);
+                                }
+                                MouseEventKind::ScrollDown => {
+                                    self.processes.cancel_kill();
+                                    self.processes.move_sel(3);
+                                }
+                                MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                                    if mouse.row == 0 {
+                                        self.processes.cancel_kill();
+                                        self.processes.close_inspector();
+                                        self.tab = 0;
+                                    } else {
+                                        let tr = self.processes.table_rect.get();
+                                        if mouse.column >= tr.x && mouse.column < tr.right() {
+                                            if mouse.row == tr.y {
+                                                let mem_x = self.processes.mem_col_x.get();
+                                                let cpu_x = self.processes.cpu_col_x.get();
+                                                if mem_x > 0 && mouse.column >= mem_x {
+                                                    self.processes.sort_mem = true;
+                                                    self.processes.sort_now();
+                                                } else if cpu_x > 0 && mouse.column >= cpu_x {
+                                                    self.processes.sort_mem = false;
+                                                    self.processes.sort_now();
+                                                }
+                                            } else if mouse.row > tr.y && mouse.row < tr.bottom() {
+                                                self.processes.cancel_kill();
+                                                let row_idx = (mouse.row - tr.y - 1) as usize;
+                                                let target =
+                                                    self.processes.scroll.get() + row_idx;
+                                                if target < self.processes.view_len() {
+                                                    if self.processes.selected == target {
+                                                        self.processes.toggle_inspect_selected();
+                                                    } else {
+                                                        self.processes.selected = target;
+                                                        if self.processes.is_inspecting() {
+                                                            self.processes
+                                                                .toggle_inspect_selected();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                        ) && mouse.row == 0
+                        {
+                            // Click the breadcrumb to go back.
+                            self.processes.cancel_kill();
+                            self.processes.close_inspector();
+                            self.tab = 0;
                         }
                         continue;
                     }
                     let Event::Key(k) = event else { continue };
+                    if self.processes.confirm_kill.is_some() {
+                        match k.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                self.processes.execute_kill(false);
+                            }
+                            KeyCode::Char('K') => {
+                                self.processes.execute_kill(true);
+                            }
+                            _ => {
+                                self.processes.cancel_kill();
+                            }
+                        }
+                        continue;
+                    }
                     // Filter typing captures all keys while active.
                     if self.processes.filter_mode {
                         match k.code {
@@ -110,9 +184,25 @@ impl AppState {
                         {
                             self.running = false
                         }
+                        KeyCode::Char('c') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.copy_selected();
+                            }
+                        }
+                        KeyCode::Char('x') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.request_kill_selected();
+                            }
+                        }
+                        KeyCode::Char('o') => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.reveal_selected_in_finder();
+                            }
+                        }
                         KeyCode::Char(c @ '1'..='9') => {
                             let i = (c as usize) - ('1' as usize);
                             if i < TABS.len() {
+                                self.processes.cancel_kill();
                                 if TABS[i] != "PROCESSES" {
                                     self.processes.close_inspector();
                                 }
@@ -120,6 +210,7 @@ impl AppState {
                             }
                         }
                         KeyCode::Char('0') => {
+                            self.processes.cancel_kill();
                             self.processes.close_inspector();
                             self.tab = 0;
                         }
@@ -138,6 +229,7 @@ impl AppState {
                             self.set_interval_ms(self.interval_ms.saturating_sub(500).max(200));
                         }
                         KeyCode::Char('/') => {
+                            self.processes.cancel_kill();
                             self.tab = TABS.iter().position(|t| *t == "PROCESSES").unwrap_or(self.tab);
                             self.processes.filter_mode = true;
                         }
@@ -168,6 +260,16 @@ impl AppState {
                                 self.focus = crate::ui::neighbor(self.focus, 0, 1, show_gpu);
                             } else if TABS[self.tab] == "PROCESSES" {
                                 self.processes.move_sel(1);
+                            }
+                        }
+                        KeyCode::PageUp => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.move_sel(-15);
+                            }
+                        }
+                        KeyCode::PageDown => {
+                            if TABS[self.tab] == "PROCESSES" {
+                                self.processes.move_sel(15);
                             }
                         }
                         KeyCode::Char('g') => {
