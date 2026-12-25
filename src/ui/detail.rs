@@ -66,10 +66,13 @@ fn draw_process_inspector(
     procs.cmd_row_rect.set(Rect::default());
     procs.exe_row_rect.set(Rect::default());
     procs.cwd_row_rect.set(Rect::default());
+    procs.inspector_rect.set(Rect::default());
+    procs.inspect_val_w.set(0);
     let hist = &procs.inspected_cpu_hist;
     if area.height < 4 || area.width < 30 {
         return;
     }
+    procs.inspector_rect.set(area);
     let border_color = if detail.alive { ACCENT } else { HOT };
     let badge = if detail.alive {
         Span::styled(" Esc close ", Style::new().fg(DIM))
@@ -238,6 +241,7 @@ fn draw_process_inspector(
     }
     if rh >= 4 {
         let val_w = (right.width as usize).saturating_sub(5);
+        procs.inspect_val_w.set(val_w);
         let render_field = |f: &mut Frame,
                             row_y: u16,
                             field: InspectField,
@@ -1151,6 +1155,8 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             s.processes.cmd_row_rect.set(Rect::default());
             s.processes.exe_row_rect.set(Rect::default());
             s.processes.cwd_row_rect.set(Rect::default());
+            s.processes.inspector_rect.set(Rect::default());
+            s.processes.inspect_val_w.set(0);
             let table_area = if let Some(ref detail) = s.processes.inspected
                 && area.height >= 13
             {

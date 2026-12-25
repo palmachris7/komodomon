@@ -33,8 +33,8 @@ komodomon --version
 - Arrow keys (and `j` / `k`): navigate Overview cards and Processes (`PageUp` / `PageDown` jump)
 - Mouse scroll & click: scroll Processes (including in Overview), select/inspect rows, sort `USER`/`TIME`/`CPU%`/`MEM` headers, toggle tree branches, click `Parent` or `CMD`/`EXE`/`CWD`
 - `Enter` or click: open detail view / inspect process in Processes (`CMD`, `EXE`, `CWD`, TCP `Ports`)
-- `Tab` / `←` / `→`: select and horizontally scroll `CMD` / `EXE` / `CWD` in the Inspector
-- `t`: toggle collapsible process tree (`←`/`→` collapse/expand with summed CPU/MEM)
+- `Tab` / `h` / `l` / `[` / `]` (or `←` / `→` outside Tree mode, or mouse wheel over the Inspector): select and scroll `CMD` / `EXE` / `CWD` in the Inspector
+- `t`: toggle collapsible process tree (`←`/`→` always collapse/expand with summed CPU/MEM, even with the Inspector open)
 - `u`: toggle all users / only current user in Processes
 - `f`: follow selected PID as rows move
 - `p`: jump to parent process in the Inspector

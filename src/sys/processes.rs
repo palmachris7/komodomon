@@ -696,18 +696,14 @@ fn build_tree_rows<'a>(
         list.sort_by(|&ai, &bi| {
             let a = procs[ai];
             let b = procs[bi];
-            let (ac, am, at) = if collapsed.contains(&a.pid) {
-                let r = memo.get(&ai).copied().unwrap_or((0, a.cpu, a.mem_bytes, a.cpu_time_ms));
-                (r.1, r.2, r.3)
-            } else {
-                (a.cpu, a.mem_bytes, a.cpu_time_ms)
-            };
-            let (bc, bm, bt) = if collapsed.contains(&b.pid) {
-                let r = memo.get(&bi).copied().unwrap_or((0, b.cpu, b.mem_bytes, b.cpu_time_ms));
-                (r.1, r.2, r.3)
-            } else {
-                (b.cpu, b.mem_bytes, b.cpu_time_ms)
-            };
+            let (_, ac, am, at) = memo
+                .get(&ai)
+                .copied()
+                .unwrap_or((0, a.cpu, a.mem_bytes, a.cpu_time_ms));
+            let (_, bc, bm, bt) = memo
+                .get(&bi)
+                .copied()
+                .unwrap_or((0, b.cpu, b.mem_bytes, b.cpu_time_ms));
             compare_metrics(
                 ac, am, at, &a.user, a.pid, bc, bm, bt, &b.user, b.pid, sort_key, sort_desc,
             )
@@ -843,6 +839,8 @@ pub struct ProcessState {
     pub cmd_row_rect: Cell<Rect>,
     pub exe_row_rect: Cell<Rect>,
     pub cwd_row_rect: Cell<Rect>,
+    pub inspector_rect: Cell<Rect>,
+    pub inspect_val_w: Cell<usize>,
     pub overview_rect: Cell<Rect>,
     pub overview_scroll: Cell<usize>,
     pub filter: String,
@@ -980,6 +978,8 @@ impl ProcessState {
             cmd_row_rect: Cell::new(Rect::default()),
             exe_row_rect: Cell::new(Rect::default()),
             cwd_row_rect: Cell::new(Rect::default()),
+            inspector_rect: Cell::new(Rect::default()),
+            inspect_val_w: Cell::new(0),
             overview_rect: Cell::new(Rect::default()),
             overview_scroll: Cell::new(0),
             filter: String::new(),
@@ -1131,7 +1131,11 @@ impl ProcessState {
         if !self.collapsed.remove(&pid) {
             self.collapsed.insert(pid);
         }
-        self.selected = self.selected.min(self.view_len().saturating_sub(1));
+        if let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid) {
+            self.selected = pos;
+        } else {
+            self.selected = self.selected.min(self.view_len().saturating_sub(1));
+        }
     }
 
     pub fn collapse_selected(&mut self) {
@@ -1147,6 +1151,9 @@ impl ProcessState {
         };
         if collapsed == Some(false) {
             self.collapsed.insert(pid);
+            if let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid) {
+                self.selected = pos;
+            }
         } else if ppid > 0
             && let Some(pos) = self.rows().iter().position(|r| r.proc.pid == ppid)
         {
@@ -1167,15 +1174,48 @@ impl ProcessState {
         };
         if collapsed == Some(true) {
             self.collapsed.remove(&pid);
+            if let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid) {
+                self.selected = pos;
+            }
+        }
+    }
+
+    fn has_distinct_exe(d: &ProcDetail) -> bool {
+        d.exe_path
+            .as_deref()
+            .is_some_and(|exe| !exe.is_empty() && !d.full_cmd.starts_with(exe))
+    }
+
+    fn inspect_field_text(&self, field: InspectField) -> Option<String> {
+        let d = self.inspected.as_ref()?;
+        match field {
+            InspectField::Cmd => Some(d.full_cmd.clone()),
+            InspectField::Exe => d.exe_path.as_deref().map(|exe| {
+                let home = std::env::var("HOME").ok();
+                shorten_home(exe, home.as_deref())
+            }),
+            InspectField::Cwd => Some(d.cwd.clone().unwrap_or_else(|| "—".to_string())),
+        }
+    }
+
+    fn active_inspect_max_hscroll(&self) -> usize {
+        let val_w = self.inspect_val_w.get();
+        if val_w == 0 {
+            return 0;
+        }
+        let Some(text) = self.inspect_field_text(self.inspect_field) else {
+            return 0;
+        };
+        let len = text.chars().count();
+        if len <= val_w {
+            0
+        } else {
+            len.saturating_sub(val_w.saturating_sub(1))
         }
     }
 
     pub fn cycle_inspect_field(&mut self) {
-        let has_exe = self.inspected.as_ref().is_some_and(|d| {
-            d.exe_path
-                .as_deref()
-                .is_some_and(|exe| !exe.is_empty() && !d.full_cmd.starts_with(exe))
-        });
+        let has_exe = self.inspected.as_ref().is_some_and(Self::has_distinct_exe);
         self.inspect_field = match self.inspect_field {
             InspectField::Cmd => {
                 if has_exe {
@@ -1196,8 +1236,88 @@ impl ProcessState {
     }
 
     pub fn scroll_inspect_x(&mut self, delta: isize) {
-        let next = self.inspect_hscroll as isize + delta;
-        self.inspect_hscroll = next.max(0) as usize;
+        let next = (self.inspect_hscroll as isize + delta).max(0) as usize;
+        if self.inspect_val_w.get() > 0 {
+            self.inspect_hscroll = next.min(self.active_inspect_max_hscroll());
+        } else {
+            self.inspect_hscroll = next;
+        }
+    }
+
+    pub fn scroll_inspector_wheel(&mut self, down: bool) {
+        let Some(d) = self.inspected.as_ref() else {
+            return;
+        };
+        let fields: &[InspectField] = if Self::has_distinct_exe(d) {
+            &[InspectField::Cmd, InspectField::Exe, InspectField::Cwd]
+        } else {
+            &[InspectField::Cmd, InspectField::Cwd]
+        };
+        let cur_idx = fields
+            .iter()
+            .position(|&f| f == self.inspect_field)
+            .unwrap_or(0);
+        let max_h = self.active_inspect_max_hscroll();
+        const STEP: usize = 12;
+        if down {
+            if self.inspect_hscroll < max_h {
+                self.inspect_hscroll = (self.inspect_hscroll + STEP).min(max_h);
+            } else if cur_idx + 1 < fields.len() {
+                self.inspect_field = fields[cur_idx + 1];
+                self.inspect_hscroll = 0;
+            }
+        } else if self.inspect_hscroll > 0 {
+            self.inspect_hscroll = self.inspect_hscroll.saturating_sub(STEP);
+        } else if cur_idx > 0 {
+            self.inspect_field = fields[cur_idx - 1];
+            self.inspect_hscroll = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        let (_tx, rx) = mpsc::channel();
+        Self {
+            procs: Vec::new(),
+            cpu_hist: HashMap::new(),
+            inspected: None,
+            inspected_cpu_hist: Vec::new(),
+            inspected_pid: Arc::new(AtomicU32::new(NO_PID)),
+            selected: 0,
+            scroll: Cell::new(0),
+            table_rect: Cell::new(Rect::default()),
+            user_col_x: Cell::new(0),
+            time_col_x: Cell::new(0),
+            cpu_col_x: Cell::new(0),
+            mem_col_x: Cell::new(0),
+            parent_rect: Cell::new(Rect::default()),
+            cmd_row_rect: Cell::new(Rect::default()),
+            exe_row_rect: Cell::new(Rect::default()),
+            cwd_row_rect: Cell::new(Rect::default()),
+            inspector_rect: Cell::new(Rect::default()),
+            inspect_val_w: Cell::new(0),
+            overview_rect: Cell::new(Rect::default()),
+            overview_scroll: Cell::new(0),
+            filter: String::new(),
+            filter_mode: false,
+            sort_key: SortKey::Cpu,
+            sort_desc: true,
+            paused: false,
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            follow_pid: None,
+            only_mine: false,
+            current_user: String::new(),
+            tree_mode: false,
+            collapsed: HashSet::new(),
+            inspect_field: InspectField::Cmd,
+            inspect_hscroll: 0,
+            confirm_kill: None,
+            notice: None,
+            wake_seq: Arc::new(AtomicU64::new(0)),
+            rx,
+            running: Arc::new(AtomicBool::new(false)),
+            interval_ms: Arc::new(AtomicU64::new(1000)),
+        }
     }
 
     pub fn history(&self, pid: u32) -> &[f32] {
@@ -1776,5 +1896,148 @@ mod tests {
             compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::User, true),
             std::cmp::Ordering::Less
         );
+    }
+
+    #[test]
+    fn build_tree_rows_keeps_order_stable_when_expanding_or_collapsing() {
+        let herdr = ProcInfo {
+            pid: 10,
+            ppid: 1,
+            name: "herdr".into(),
+            args: String::new(),
+            full_cmd: "herdr".into(),
+            user: "me".into(),
+            status: "Sleeping",
+            run_time_secs: 60,
+            cpu_time_ms: 1000,
+            cpu: 0.1,
+            mem_bytes: 100,
+        };
+        let worker = ProcInfo {
+            pid: 11,
+            ppid: 10,
+            name: "worker".into(),
+            args: String::new(),
+            full_cmd: "worker".into(),
+            user: "me".into(),
+            status: "Running",
+            run_time_secs: 50,
+            cpu_time_ms: 2000,
+            cpu: 9.0,
+            mem_bytes: 200,
+        };
+        let other = ProcInfo {
+            pid: 20,
+            ppid: 1,
+            name: "other".into(),
+            args: String::new(),
+            full_cmd: "other".into(),
+            user: "me".into(),
+            status: "Running",
+            run_time_secs: 50,
+            cpu_time_ms: 500,
+            cpu: 3.0,
+            mem_bytes: 150,
+        };
+        let list = vec![&herdr, &worker, &other];
+
+        let mut collapsed_set = HashSet::new();
+        collapsed_set.insert(10);
+        let collapsed = build_tree_rows(&list, &collapsed_set, SortKey::Cpu, true);
+        assert_eq!(collapsed[0].proc.pid, 10);
+        assert_eq!(collapsed[1].proc.pid, 20);
+
+        let expanded = build_tree_rows(&list, &HashSet::new(), SortKey::Cpu, true);
+        assert_eq!(expanded[0].proc.pid, 10);
+        assert_eq!(expanded[1].proc.pid, 11);
+        assert_eq!(expanded[2].proc.pid, 20);
+    }
+
+    #[test]
+    fn scroll_inspector_wheel_scrolls_long_field_then_switches_fields() {
+        let mut st = ProcessState::new_for_test();
+        st.inspected = Some(ProcDetail {
+            pid: 10,
+            ppid: 1,
+            name: "foo".into(),
+            status: "Running".into(),
+            run_time_secs: 10,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            parent_name: "launchd".into(),
+            user: "me".into(),
+            threads: Some(2),
+            cpu: 1.0,
+            mem_bytes: 1024,
+            full_cmd: "a".repeat(30),
+            exe_path: Some("/usr/bin/foo".into()),
+            cwd: Some("~/Projects/very-long-directory-name-here".into()),
+            cwd_raw: None,
+            ports: Vec::new(),
+            alive: true,
+        });
+        st.inspect_val_w.set(16);
+
+        assert_eq!(st.inspect_field, InspectField::Cmd);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cmd);
+        assert_eq!(st.inspect_hscroll, 12);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cmd);
+        assert_eq!(st.inspect_hscroll, 15);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Exe);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        // Exe fits within 16 chars (max_h = 0), so next down switches directly to Cwd.
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        // Scroll Cwd horizontally and verify clamping with no wrap.
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 12);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 24);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 25);
+
+        st.scroll_inspector_wheel(true);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 25);
+
+        // Scroll up unwinds Cwd hscroll, then switches Cwd -> Exe -> Cmd without wrapping.
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 13);
+
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 1);
+
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Cwd);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Exe);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Cmd);
+        assert_eq!(st.inspect_hscroll, 0);
+
+        st.scroll_inspector_wheel(false);
+        assert_eq!(st.inspect_field, InspectField::Cmd);
+        assert_eq!(st.inspect_hscroll, 0);
     }
 }

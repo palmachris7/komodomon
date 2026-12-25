@@ -157,7 +157,11 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             )))
         } else {
             let hint = if s.processes.is_inspecting() {
-                " Tab/←→ field   p parent   x kill   c copy   o finder   f follow   Space pause"
+                if s.processes.tree_mode {
+                    " Tab/[ ] field   ←→ tree   p parent   x kill   c copy   o finder   Space pause"
+                } else {
+                    " Tab/←→ field   p parent   x kill   c copy   o finder   f follow   Space pause"
+                }
             } else {
                 " t tree   u user   f follow   s sort   x kill   c copy   o finder   Space pause"
             };
