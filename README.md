@@ -31,12 +31,18 @@ komodomon --version
 ### Keys
 
 - Arrow keys (and `j` / `k`): navigate Overview cards and Processes (`PageUp` / `PageDown` jump)
-- Mouse scroll & click: scroll Processes, select/inspect rows, sort `CPU%`/`MEM` headers
-- `Enter` or click: open detail view / inspect process in Processes (`CMD`, `EXE`, `CWD`)
+- Mouse scroll & click: scroll Processes (including in Overview), select/inspect rows, sort `USER`/`TIME`/`CPU%`/`MEM` headers, toggle tree branches, click `Parent` or `CMD`/`EXE`/`CWD`
+- `Enter` or click: open detail view / inspect process in Processes (`CMD`, `EXE`, `CWD`, TCP `Ports`)
+- `Tab` / `←` / `→`: select and horizontally scroll `CMD` / `EXE` / `CWD` in the Inspector
+- `t`: toggle collapsible process tree (`←`/`→` collapse/expand with summed CPU/MEM)
+- `u`: toggle all users / only current user in Processes
+- `f`: follow selected PID as rows move
+- `p`: jump to parent process in the Inspector
+- `s`: cycle `CPU%` / `MEM` / `TIME` / `USER` sort in Processes
+- `Space`: pause / resume live updates (`PAUSED`)
 - `x`: kill selected process (with `[y]` `SIGTERM` / `[K]` `SIGKILL` confirmation)
-- `c`: copy selected process command to clipboard
-- `o`: reveal selected process executable in Finder
-- `s`: toggle CPU/MEM sort in Processes
+- `c`: copy selected command (or active `CMD`/`EXE`/`CWD` field) to clipboard
+- `o`: reveal executable (or open `CWD` folder) in Finder
 - `1`–`9`: jump directly to a view (`0` or `Esc`: back to Overview)
 - `/`: filter processes
 - `+` / `-`: adjust refresh interval

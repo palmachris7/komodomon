@@ -157,9 +157,9 @@ pub fn draw(f: &mut Frame, s: &AppState) {
             )))
         } else {
             let hint = if s.processes.is_inspecting() {
-                " ↑↓/scroll   Enter close   x kill   c copy   o finder   s sort   / filter"
+                " Tab/←→ field   p parent   x kill   c copy   o finder   f follow   Space pause"
             } else {
-                " ↑↓/scroll   Enter inspect   x kill   c copy   o finder   s sort   / filter"
+                " t tree   u user   f follow   s sort   x kill   c copy   o finder   Space pause"
             };
             Paragraph::new(Line::from(Span::styled(hint, Style::new().fg(DIM))))
         }
@@ -171,10 +171,15 @@ pub fn draw(f: &mut Frame, s: &AppState) {
     };
     f.render_widget(footer, rows[2]);
 
-    // Model name + LIVE in the empty right side of the footer.
+    // Model name + LIVE / PAUSED in the empty right side of the footer.
+    let status_span = if s.processes.paused {
+        Span::styled("  PAUSED ", Style::new().fg(WARM).bold())
+    } else {
+        Span::styled("  LIVE ", Style::new().fg(COOL))
+    };
     let meta = vec![
         Span::styled(s.chip_name.clone(), Style::new().fg(BRIGHT).bold()),
-        Span::styled("  LIVE ", Style::new().fg(COOL)),
+        status_span,
     ];
     let meta_width: u16 = meta.iter().map(|sp| sp.content.chars().count() as u16).sum();
     let footer_area = rows[2];

@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Paragraph, Widget};
 
 use crate::app::{AppState, TABS};
 use crate::sys::fans::Fan;
-use crate::sys::processes::{ProcDetail, shorten_home};
+use crate::sys::processes::{InspectField, ProcDetail, ProcessState, SortKey, shorten_home};
 use crate::telemetry::thermal::FanTelemetry;
 use super::components::{self, HistoryKind};
 use super::overview::fan_overview_chart;
@@ -59,9 +59,14 @@ fn draw_process_inspector(
     f: &mut Frame,
     area: Rect,
     detail: &ProcDetail,
-    hist: &[f32],
+    procs: &ProcessState,
     total_ram: u64,
 ) {
+    procs.parent_rect.set(Rect::default());
+    procs.cmd_row_rect.set(Rect::default());
+    procs.exe_row_rect.set(Rect::default());
+    procs.cwd_row_rect.set(Rect::default());
+    let hist = &procs.inspected_cpu_hist;
     if area.height < 4 || area.width < 30 {
         return;
     }
@@ -152,39 +157,59 @@ fn draw_process_inspector(
     let rh = right.height as usize;
 
     if rh >= 1 {
+        let mut line0 = vec![
+            Span::styled("Status ", Style::new().fg(DIM)),
+            Span::styled(detail.status.clone(), Style::new().fg(status_fg).bold()),
+            Span::styled("   Elapsed ", Style::new().fg(DIM)),
+            Span::styled(fmt_elapsed(detail.run_time_secs), Style::new().fg(BRIGHT)),
+            Span::styled("   Threads ", Style::new().fg(DIM)),
+            Span::styled(threads_str, Style::new().fg(BRIGHT)),
+        ];
+        if !detail.ports.is_empty() {
+            let shown: Vec<String> = detail.ports.iter().take(4).map(|p| format!(":{p}")).collect();
+            let mut ports_str = shown.join(", ");
+            if detail.ports.len() > 4 {
+                ports_str.push_str(&format!(" +{}", detail.ports.len() - 4));
+            }
+            line0.push(Span::styled("   Ports ", Style::new().fg(DIM)));
+            line0.push(Span::styled(ports_str, Style::new().fg(ACCENT).bold()));
+        }
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("Status ", Style::new().fg(DIM)),
-                Span::styled(detail.status.clone(), Style::new().fg(status_fg).bold()),
-                Span::styled("   Elapsed ", Style::new().fg(DIM)),
-                Span::styled(fmt_elapsed(detail.run_time_secs), Style::new().fg(BRIGHT)),
-                Span::styled("   Threads ", Style::new().fg(DIM)),
-                Span::styled(threads_str, Style::new().fg(BRIGHT)),
-            ])),
+            Paragraph::new(Line::from(line0)),
             Rect::new(right.x, right.y, right.width, 1),
         );
     }
     if rh >= 2 {
+        let io_r = detail
+            .io_read_bytes
+            .map(fmt_bytes_total)
+            .unwrap_or_else(|| "—".to_string());
+        let io_w = detail
+            .io_write_bytes
+            .map(fmt_bytes_total)
+            .unwrap_or_else(|| "—".to_string());
+        let parent_disp = truncate_ellipsis(&detail.parent_name, 16);
+        let parent_label = "   Parent ";
+        let io_prefix_w = ("IO/R ".len() + io_r.chars().count() + "   IO/W ".len() + io_w.chars().count()) as u16;
+        let parent_x = right.x + io_prefix_w + 3; // skip leading 3 spaces
+        let parent_w = ("Parent ".len() + parent_disp.chars().count()) as u16;
+        if detail.ppid > 0 && parent_x < right.right() {
+            procs.parent_rect.set(Rect::new(
+                parent_x,
+                right.y + 1,
+                parent_w.min(right.right().saturating_sub(parent_x)),
+                1,
+            ));
+        }
+        let parent_fg = if detail.ppid > 0 { FROST } else { BRIGHT };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled("IO/R ", Style::new().fg(DIM)),
-                Span::styled(
-                    detail
-                        .io_read_bytes
-                        .map(fmt_bytes_total)
-                        .unwrap_or_else(|| "—".to_string()),
-                    Style::new().fg(BRIGHT),
-                ),
+                Span::styled(io_r, Style::new().fg(BRIGHT)),
                 Span::styled("   IO/W ", Style::new().fg(DIM)),
-                Span::styled(
-                    detail
-                        .io_write_bytes
-                        .map(fmt_bytes_total)
-                        .unwrap_or_else(|| "—".to_string()),
-                    Style::new().fg(BRIGHT),
-                ),
-                Span::styled("   Parent ", Style::new().fg(DIM)),
-                Span::styled(truncate_ellipsis(&detail.parent_name, 16), Style::new().fg(BRIGHT)),
+                Span::styled(io_w, Style::new().fg(BRIGHT)),
+                Span::styled(parent_label, Style::new().fg(DIM)),
+                Span::styled(parent_disp, Style::new().fg(parent_fg)),
                 Span::styled("   User ", Style::new().fg(DIM)),
                 Span::styled(truncate_ellipsis(&detail.user, 14), Style::new().fg(BRIGHT)),
             ])),
@@ -212,61 +237,78 @@ fn draw_process_inspector(
         );
     }
     if rh >= 4 {
-        let val_w = (right.width as usize).saturating_sub(4);
-        let cmd_chars: Vec<char> = detail.full_cmd.chars().collect();
-        let line1: String = cmd_chars.iter().take(val_w).collect();
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("CMD ", Style::new().fg(DIM)),
-                Span::styled(line1, Style::new().fg(DIM)),
-            ])),
-            Rect::new(right.x, right.y + 3, right.width, 1),
+        let val_w = (right.width as usize).saturating_sub(5);
+        let render_field = |f: &mut Frame,
+                            row_y: u16,
+                            field: InspectField,
+                            label: &str,
+                            text: &str,
+                            default_fg: Color| {
+            let row_rect = Rect::new(right.x, row_y, right.width, 1);
+            match field {
+                InspectField::Cmd => procs.cmd_row_rect.set(row_rect),
+                InspectField::Exe => procs.exe_row_rect.set(row_rect),
+                InspectField::Cwd => procs.cwd_row_rect.set(row_rect),
+            }
+            let active = procs.inspect_field == field;
+            let prefix = if active {
+                format!("▸{label} ")
+            } else {
+                format!(" {label} ")
+            };
+            let shown = if active {
+                slice_hscroll(text, procs.inspect_hscroll, val_w)
+            } else {
+                truncate_ellipsis(text, val_w)
+            };
+            let shown_len = shown.chars().count();
+            let pad = val_w.saturating_sub(shown_len);
+            let lbl_style = if active {
+                Style::new().fg(ACCENT).bg(SEL_BG).bold()
+            } else {
+                Style::new().fg(DIM)
+            };
+            let val_style = if active {
+                Style::new().fg(BRIGHT).bg(SEL_BG)
+            } else {
+                Style::new().fg(default_fg)
+            };
+            let mut spans = vec![
+                Span::styled(prefix, lbl_style),
+                Span::styled(shown, val_style),
+            ];
+            if pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), val_style));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+        };
+
+        render_field(
+            f,
+            right.y + 3,
+            InspectField::Cmd,
+            "CMD",
+            &detail.full_cmd,
+            DIM,
         );
+
         let show_exe = detail
             .exe_path
             .as_deref()
             .filter(|exe| !exe.is_empty() && !detail.full_cmd.starts_with(exe));
         let cwd_text = detail.cwd.as_deref().unwrap_or("—");
-        let mut cwd_rendered = false;
-        if rh >= 5 {
-            if let Some(exe) = show_exe {
+
+        if let Some(exe) = show_exe {
+            if rh >= 5 {
                 let home = std::env::var("HOME").ok();
-                let exe_disp = truncate_ellipsis(&shorten_home(exe, home.as_deref()), val_w);
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("EXE ", Style::new().fg(DIM)),
-                        Span::styled(exe_disp, Style::new().fg(DIM)),
-                    ])),
-                    Rect::new(right.x, right.y + 4, right.width, 1),
-                );
-            } else if cmd_chars.len() > val_w {
-                let rest: String = cmd_chars.iter().skip(val_w).collect();
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("    ", Style::new().fg(DIM)),
-                        Span::styled(truncate_ellipsis(&rest, val_w), Style::new().fg(DIM)),
-                    ])),
-                    Rect::new(right.x, right.y + 4, right.width, 1),
-                );
-            } else {
-                f.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled("CWD ", Style::new().fg(DIM)),
-                        Span::styled(truncate_ellipsis(cwd_text, val_w), Style::new().fg(FROST)),
-                    ])),
-                    Rect::new(right.x, right.y + 4, right.width, 1),
-                );
-                cwd_rendered = true;
+                let exe_short = shorten_home(exe, home.as_deref());
+                render_field(f, right.y + 4, InspectField::Exe, "EXE", &exe_short, DIM);
             }
-        }
-        if rh >= 6 && !cwd_rendered {
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("CWD ", Style::new().fg(DIM)),
-                    Span::styled(truncate_ellipsis(cwd_text, val_w), Style::new().fg(FROST)),
-                ])),
-                Rect::new(right.x, right.y + 5, right.width, 1),
-            );
+            if rh >= 6 {
+                render_field(f, right.y + 5, InspectField::Cwd, "CWD", cwd_text, FROST);
+            }
+        } else if rh >= 5 {
+            render_field(f, right.y + 4, InspectField::Cwd, "CWD", cwd_text, FROST);
         }
     }
 }
@@ -293,6 +335,39 @@ fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     }
     let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
+    out
+}
+
+fn slice_hscroll(s: &str, offset: usize, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_w {
+        return s.to_string();
+    }
+    let max_start = chars.len().saturating_sub(max_w.saturating_sub(1));
+    let start = offset.min(max_start);
+    if start == 0 {
+        return truncate_ellipsis(s, max_w);
+    }
+    if max_w == 1 {
+        return "‹".to_string();
+    }
+    let mut out = String::with_capacity(max_w * 3);
+    out.push('‹');
+    let avail = max_w - 1;
+    let remaining = chars.len() - start;
+    if remaining > avail {
+        for &ch in &chars[start..start + avail - 1] {
+            out.push(ch);
+        }
+        out.push('…');
+    } else {
+        for &ch in &chars[start..] {
+            out.push(ch);
+        }
+    }
     out
 }
 
@@ -1072,6 +1147,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             }
         }
         _ => {
+            s.processes.parent_rect.set(Rect::default());
+            s.processes.cmd_row_rect.set(Rect::default());
+            s.processes.exe_row_rect.set(Rect::default());
+            s.processes.cwd_row_rect.set(Rect::default());
             let table_area = if let Some(ref detail) = s.processes.inspected
                 && area.height >= 13
             {
@@ -1083,39 +1162,41 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
                     .as_ref()
                     .map(|a| a.total)
                     .unwrap_or(0);
-                draw_process_inspector(
-                    f,
-                    split[0],
-                    detail,
-                    &s.processes.inspected_cpu_hist,
-                    total_ram,
-                );
+                draw_process_inspector(f, split[0], detail, &s.processes, total_ram);
                 split[1]
             } else {
                 area
             };
 
-            let n = s.processes.view_len();
+            let rows = s.processes.rows();
+            let n = rows.len();
             let pos = if n == 0 {
                 "0/0".to_string()
             } else {
                 format!("{}/{n}", s.processes.selected.min(n - 1) + 1)
             };
-            let title = if s.processes.filter_mode {
-                format!("▤ Processes · {pos} — filter: {}▌", s.processes.filter)
+            let mut title = format!("▤ Processes · {pos}");
+            if s.processes.tree_mode {
+                title.push_str(" · tree");
+            }
+            if s.processes.only_mine {
+                title.push_str(&format!(" · {}", s.processes.current_user));
+            }
+            if s.processes.follow_pid.is_some() {
+                title.push_str(" · follow");
+            }
+            if s.processes.filter_mode {
+                title.push_str(&format!(" — filter: {}▌", s.processes.filter));
             } else if !s.processes.filter.is_empty() {
-                format!("▤ Processes · {pos} — [{}] (Esc clears)", s.processes.filter)
-            } else {
-                format!("▤ Processes · {pos}")
-            };
+                title.push_str(&format!(" — [{}] (Esc clears)", s.processes.filter));
+            }
             let b = components::panel(&title);
             let inner = b.inner(table_area);
             f.render_widget(b, table_area);
             if inner.height < 2 || inner.width < 20 {
                 return;
             }
-            let view = s.processes.view();
-            if view.is_empty() {
+            if rows.is_empty() {
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         "no matches — Esc clears filter",
@@ -1129,10 +1210,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             // Keep the selection on screen: move within the viewport window
             // before scrolling instead of pinning selection to the bottom row.
             let visible = inner.height.saturating_sub(1) as usize;
-            let scrollable = view.len() > visible;
+            let scrollable = rows.len() > visible;
             let scrollbar_w = usize::from(scrollable);
             let table_w = (inner.width as usize).saturating_sub(scrollbar_w);
-            let max_offset = view.len().saturating_sub(visible);
+            let max_offset = rows.len().saturating_sub(visible);
             let offset = scroll_offset(s.processes.selected, s.processes.scroll.get(), visible)
                 .min(max_offset);
             s.processes.scroll.set(offset);
@@ -1149,33 +1230,55 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             s.processes
                 .table_rect
                 .set(Rect::new(inner.x, inner.y, table_w as u16, inner.height));
-            let cpu_x = inner.x
-                + (1 + 6 + 2 + name_w + user_w + time_w + spark_w + 2) as u16;
+            let user_x = if show_user {
+                inner.x + (1 + 6 + 2 + name_w + 2) as u16
+            } else {
+                0
+            };
+            let time_x = if show_time {
+                inner.x + (1 + 6 + 2 + name_w + user_w + 2) as u16
+            } else {
+                0
+            };
+            let cpu_x = inner.x + (1 + 6 + 2 + name_w + user_w + time_w + spark_w + 2) as u16;
+            s.processes.user_col_x.set(user_x);
+            s.processes.time_col_x.set(time_x);
             s.processes.cpu_col_x.set(cpu_x);
             s.processes.mem_col_x.set(cpu_x + 9);
 
+            let arrow = if s.processes.sort_desc { "↓" } else { "↑" };
             let mut hdr = vec![
                 Span::styled(format!(" {:>6}  ", "PID"), Style::new().fg(DIM)),
                 Span::styled(format!("{:<name_w$}", "NAME"), Style::new().fg(DIM)),
             ];
             if show_user {
-                hdr.push(Span::styled(format!("  {:<10}", "USER"), Style::new().fg(DIM)));
+                let (u_hdr, u_style) = if s.processes.sort_key == SortKey::User {
+                    (format!("USER {arrow}"), Style::new().fg(TITLE).bold())
+                } else {
+                    ("USER".to_string(), Style::new().fg(DIM))
+                };
+                hdr.push(Span::styled(format!("  {u_hdr:<10}"), u_style));
             }
             if show_time {
-                hdr.push(Span::styled(format!("  {:>8}", "TIME"), Style::new().fg(DIM)));
+                let (t_hdr, t_style) = if s.processes.sort_key == SortKey::Time {
+                    (format!("TIME {arrow}"), Style::new().fg(TITLE).bold())
+                } else {
+                    ("TIME".to_string(), Style::new().fg(DIM))
+                };
+                hdr.push(Span::styled(format!("  {t_hdr:>8}"), t_style));
             }
             if show_spark {
                 hdr.push(Span::styled("          ", Style::new().fg(DIM)));
             }
-            let (cpu_hdr, cpu_hdr_style) = if !s.processes.sort_mem {
-                ("CPU% ↓", Style::new().fg(TITLE).bold())
+            let (cpu_hdr, cpu_hdr_style) = if s.processes.sort_key == SortKey::Cpu {
+                (format!("CPU% {arrow}"), Style::new().fg(TITLE).bold())
             } else {
-                ("CPU%", Style::new().fg(DIM))
+                ("CPU%".to_string(), Style::new().fg(DIM))
             };
-            let (mem_hdr, mem_hdr_style) = if s.processes.sort_mem {
-                ("MEM ↓", Style::new().fg(TITLE).bold())
+            let (mem_hdr, mem_hdr_style) = if s.processes.sort_key == SortKey::Mem {
+                (format!("MEM {arrow}"), Style::new().fg(TITLE).bold())
             } else {
-                ("MEM", Style::new().fg(DIM))
+                ("MEM".to_string(), Style::new().fg(DIM))
             };
             hdr.push(Span::styled("  ", Style::new().fg(DIM)));
             hdr.push(Span::styled(format!("{cpu_hdr:>7}"), cpu_hdr_style));
@@ -1187,7 +1290,14 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
                 Rect::new(inner.x, inner.y, table_w as u16, 1),
             );
 
-            for (row_idx, (i, p)) in view.iter().enumerate().skip(offset).take(visible).enumerate() {
+            for (row_idx, (i, row)) in rows
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(visible)
+                .enumerate()
+            {
+                let p = row.proc;
                 let sel = i == s.processes.selected;
                 let bg = sel.then_some(SEL_BG);
                 let st = |fg: Color, bold: bool| {
@@ -1202,19 +1312,46 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
                 };
 
                 let mut spans = vec![Span::styled(format!(" {:>6}  ", p.pid), st(DIM, false))];
+                let mut used = 0usize;
 
-                let name_disp = truncate_ellipsis(&p.name, name_w);
+                if !row.tree_prefix.is_empty() && used < name_w {
+                    let pref = truncate_ellipsis(&row.tree_prefix, name_w - used);
+                    used += pref.chars().count();
+                    spans.push(Span::styled(pref, st(DIM, false)));
+                }
+                if let Some(is_collapsed) = row.collapsed
+                    && name_w.saturating_sub(used) >= 2
+                {
+                    let (glyph, fg) = if is_collapsed {
+                        ("▸ ", ACCENT)
+                    } else {
+                        ("▾ ", DIM)
+                    };
+                    used += 2;
+                    spans.push(Span::styled(glyph, st(fg, false)));
+                }
+                if p.run_time_secs < 10 && name_w.saturating_sub(used) >= 2 {
+                    used += 2;
+                    spans.push(Span::styled("• ", st(COOL, false)));
+                }
+
+                let rem = name_w.saturating_sub(used);
+                let name_disp = truncate_ellipsis(&p.name, rem);
                 let name_len = name_disp.chars().count();
+                used += name_len;
                 spans.push(Span::styled(name_disp, st(BRIGHT, sel)));
-                if !p.args.is_empty() && name_w > name_len + 2 {
-                    let args_disp = truncate_ellipsis(&p.args, name_w - name_len - 1);
-                    let used = name_len + 1 + args_disp.chars().count();
+
+                if row.collapsed == Some(true) && row.child_count > 0 && name_w > used + 3 {
+                    let badge = truncate_ellipsis(&format!(" ({})", row.child_count), name_w - used);
+                    used += badge.chars().count();
+                    spans.push(Span::styled(badge, st(ACCENT, false)));
+                } else if !p.args.is_empty() && name_w > used + 2 {
+                    let args_disp = truncate_ellipsis(&p.args, name_w - used - 1);
+                    used += 1 + args_disp.chars().count();
                     spans.push(Span::styled(format!(" {args_disp}"), st(DIM, false)));
-                    if name_w > used {
-                        spans.push(Span::styled(" ".repeat(name_w - used), st(DIM, false)));
-                    }
-                } else if name_w > name_len {
-                    spans.push(Span::styled(" ".repeat(name_w - name_len), st(DIM, false)));
+                }
+                if name_w > used {
+                    spans.push(Span::styled(" ".repeat(name_w - used), st(DIM, false)));
                 }
 
                 if show_user {
@@ -1225,7 +1362,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
                 }
                 if show_time {
                     spans.push(Span::styled(
-                        format!("  {:>8}", fmt_cpu_time(p.cpu_time_ms)),
+                        format!("  {:>8}", fmt_cpu_time(row.eff_time_ms)),
                         st(DIM, false),
                     ));
                 }
@@ -1234,25 +1371,28 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
                     spans.extend(mini_braille_sparkline(s.processes.history(p.pid), 8, bg));
                 }
 
-                let cpu_fg = if p.cpu >= 80.0 {
+                let cpu_fg = if row.eff_cpu >= 80.0 {
                     HOT
-                } else if p.cpu >= 25.0 {
+                } else if row.eff_cpu >= 25.0 {
                     WARM
-                } else if p.cpu >= 1.0 {
+                } else if row.eff_cpu >= 1.0 {
                     COOL
                 } else {
                     DIM
                 };
-                let mem_fg = if p.mem_bytes >= 1_073_741_824 {
+                let mem_fg = if row.eff_mem >= 1_073_741_824 {
                     WARM
-                } else if p.mem_bytes >= 104_857_600 {
+                } else if row.eff_mem >= 104_857_600 {
                     COOL
                 } else {
                     DIM
                 };
-                spans.push(Span::styled(format!("  {:>6.1}%", p.cpu), st(cpu_fg, sel)));
                 spans.push(Span::styled(
-                    format!("  {:>6} ", fmt_mem_compact(p.mem_bytes)),
+                    format!("  {:>6.1}%", row.eff_cpu),
+                    st(cpu_fg, sel),
+                ));
+                spans.push(Span::styled(
+                    format!("  {:>6} ", fmt_mem_compact(row.eff_mem)),
                     st(mem_fg, sel),
                 ));
 
@@ -1264,7 +1404,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
 
             if scrollable && visible > 0 {
                 let sb_x = inner.x + inner.width - 1;
-                let thumb_h = ((visible * visible) / view.len()).clamp(1, visible);
+                let thumb_h = ((visible * visible) / rows.len()).clamp(1, visible);
                 let thumb_top = if max_offset == 0 {
                     0
                 } else {
@@ -1323,6 +1463,16 @@ mod tests {
         assert_eq!(truncate_ellipsis("áéíóú", 4), "áéí…");
         assert_eq!(truncate_ellipsis("hello", 1), "…");
         assert_eq!(truncate_ellipsis("hello", 0), "");
+    }
+
+    #[test]
+    fn slice_hscroll_windows_long_paths() {
+        assert_eq!(slice_hscroll("short", 0, 10), "short");
+        assert_eq!(slice_hscroll("short", 5, 10), "short");
+        assert_eq!(slice_hscroll("abcdefghijkl", 0, 8), "abcdefg…");
+        assert_eq!(slice_hscroll("abcdefghijkl", 2, 8), "‹cdefgh…");
+        assert_eq!(slice_hscroll("abcdefghijkl", 5, 8), "‹fghijkl");
+        assert_eq!(slice_hscroll("abcdefghijkl", 99, 8), "‹fghijkl");
     }
 
     #[test]

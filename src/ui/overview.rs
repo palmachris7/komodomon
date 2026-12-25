@@ -462,7 +462,7 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
     components::mini_history(f, cards[3], &h.total_power.to_vec(), power_max, HistoryKind::Power);
 
     if lay.processes.height >= 4 {
-        let sort_label = if s.processes.sort_mem { "MEM" } else { "CPU" };
+        let sort_label = s.processes.sort_label();
         let proc_title = if s.processes.filter.is_empty() {
             format!("▤ Processes · top {sort_label}")
         } else {
@@ -470,13 +470,27 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
         };
         let process_panel = components::panel_focused(&proc_title, s.focus == 4);
         let process_inner = process_panel.inner(lay.processes);
+        s.processes.overview_rect.set(process_inner);
         f.render_widget(process_panel, lay.processes);
         let name_width = process_inner.width.saturating_sub(15) as usize;
+        let view = s.processes.view();
+        let visible = process_inner.height.saturating_sub(1) as usize;
+        let max_off = view.len().saturating_sub(visible);
+        let ov_off = s.processes.overview_scroll.get().min(max_off);
+        s.processes.overview_scroll.set(ov_off);
         let mut lines = vec![Line::from(Span::styled(
-            format!("{:<name_width$} {:>5} {:>7}", "Name", "CPU", "MEM"), Style::new().fg(TITLE),
+            format!("{:<name_width$} {:>5} {:>7}", "Name", "CPU", "MEM"),
+            Style::new().fg(TITLE),
         ))];
-        lines.extend(s.processes.view().into_iter().take(process_inner.height.saturating_sub(1) as usize).map(|p| {
-            let name: String = p.name.chars().take(name_width).collect();
+        lines.extend(view.into_iter().skip(ov_off).take(visible).map(|p| {
+            let mut spans = Vec::with_capacity(4);
+            let rem = if p.run_time_secs < 10 && name_width >= 4 {
+                spans.push(Span::styled("• ", Style::new().fg(COOL)));
+                name_width - 2
+            } else {
+                name_width
+            };
+            let name: String = p.name.chars().take(rem).collect();
             let cpu_color = if p.cpu >= 100.0 {
                 HOT
             } else if p.cpu >= 50.0 {
@@ -484,11 +498,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, s: &AppState) {
             } else {
                 DIM
             };
-            Line::from(vec![
-                Span::styled(format!("{name:<name_width$} "), Style::new().fg(BRIGHT)),
-                Span::styled(format!("{:>4.0}% ", p.cpu), Style::new().fg(cpu_color)),
-                Span::styled(format!("{:>5.0}MB", p.mem_bytes as f64 / MIB), Style::new().fg(DIM)),
-            ])
+            spans.push(Span::styled(format!("{name:<rem$} "), Style::new().fg(BRIGHT)));
+            spans.push(Span::styled(format!("{:>4.0}% ", p.cpu), Style::new().fg(cpu_color)));
+            spans.push(Span::styled(format!("{:>5.0}MB", p.mem_bytes as f64 / MIB), Style::new().fg(DIM)));
+            Line::from(spans)
         }));
         f.render_widget(Paragraph::new(lines), process_inner);
 

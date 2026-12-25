@@ -19,9 +19,36 @@ const INSPECT_HIST_LEN: usize = 120;
 const NO_PID: u32 = u32::MAX;
 const PS_PID_CHUNK: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Cpu,
+    Mem,
+    Time,
+    User,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectField {
+    Cmd,
+    Exe,
+    Cwd,
+}
+
+pub struct ProcRow<'a> {
+    pub proc: &'a ProcInfo,
+    pub tree_prefix: String,
+    /// `Some(true)` = collapsed parent (`▸`), `Some(false)` = expanded parent (`▾`), `None` = leaf/flat.
+    pub collapsed: Option<bool>,
+    pub child_count: usize,
+    pub eff_cpu: f32,
+    pub eff_mem: u64,
+    pub eff_time_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct ProcDetail {
     pub pid: u32,
+    pub ppid: u32,
     pub name: String,
     pub status: String,
     pub run_time_secs: u64,
@@ -35,6 +62,8 @@ pub struct ProcDetail {
     pub full_cmd: String,
     pub exe_path: Option<String>,
     pub cwd: Option<String>,
+    pub cwd_raw: Option<String>,
+    pub ports: Vec<u16>,
     pub alive: bool,
 }
 
@@ -188,7 +217,7 @@ pub fn shorten_home(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
-fn read_cwd(pid: u32) -> Option<String> {
+fn read_cwd_pair(pid: u32) -> (Option<String>, Option<String>) {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
     let ret = unsafe {
@@ -209,10 +238,53 @@ fn read_cwd(pid: u32) -> Option<String> {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(max_len);
         let raw = String::from_utf8_lossy(&bytes[..end]).into_owned();
         let home = std::env::var("HOME").ok();
-        Some(shorten_home(&raw, home.as_deref()))
+        let short = shorten_home(&raw, home.as_deref());
+        (Some(short), Some(raw))
     } else {
-        None
+        (None, None)
     }
+}
+
+fn parse_lsof_ports(output: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in output.lines() {
+        if let Some(addr) = line.strip_prefix('n')
+            && let Some((_, port_s)) = addr.rsplit_once(':')
+            && let Ok(port) = port_s.parse::<u16>()
+        {
+            ports.push(port);
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+fn read_listening_ports(pid: u32) -> Vec<u16> {
+    let pid_s = pid.to_string();
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-p", &pid_s, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_lsof_ports(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn current_username() -> String {
+    unsafe {
+        let uid = libc::getuid();
+        let pw = libc::getpwuid(uid);
+        if !pw.is_null() && !(*pw).pw_name.is_null() {
+            return CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+        }
+    }
+    std::env::var("USER").unwrap_or_default()
 }
 
 fn parse_state(s: &str) -> &'static str {
@@ -534,7 +606,193 @@ fn collect_snapshot(
     Some(procs)
 }
 
-fn build_detail(procs: &[ProcInfo], target: u32) -> Option<ProcDetail> {
+fn compare_metrics(
+    a_cpu: f32,
+    a_mem: u64,
+    a_time: u64,
+    a_user: &str,
+    a_pid: u32,
+    b_cpu: f32,
+    b_mem: u64,
+    b_time: u64,
+    b_user: &str,
+    b_pid: u32,
+    key: SortKey,
+    desc: bool,
+) -> std::cmp::Ordering {
+    let ord = match key {
+        SortKey::Cpu => a_cpu
+            .partial_cmp(&b_cpu)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        SortKey::Mem => a_mem.cmp(&b_mem),
+        SortKey::Time => a_time.cmp(&b_time),
+        SortKey::User => a_user.to_lowercase().cmp(&b_user.to_lowercase()),
+    };
+    let ord = if desc { ord.reverse() } else { ord };
+    ord.then_with(|| a_pid.cmp(&b_pid))
+}
+
+fn build_tree_rows<'a>(
+    procs: &[&'a ProcInfo],
+    collapsed: &HashSet<u32>,
+    sort_key: SortKey,
+    sort_desc: bool,
+) -> Vec<ProcRow<'a>> {
+    let mut idx_by_pid: HashMap<u32, usize> = HashMap::with_capacity(procs.len());
+    for (i, p) in procs.iter().enumerate() {
+        idx_by_pid.insert(p.pid, i);
+    }
+    let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, p) in procs.iter().enumerate() {
+        if p.ppid == 0 || p.ppid == p.pid || !idx_by_pid.contains_key(&p.ppid) {
+            roots.push(i);
+        } else {
+            children.entry(p.ppid).or_default().push(i);
+        }
+    }
+
+    type Rollup = (usize, f32, u64, u64);
+    fn compute_rollup(
+        idx: usize,
+        procs: &[&ProcInfo],
+        children: &HashMap<u32, Vec<usize>>,
+        memo: &mut HashMap<usize, Rollup>,
+        visiting: &mut HashSet<u32>,
+    ) -> Rollup {
+        if let Some(&cached) = memo.get(&idx) {
+            return cached;
+        }
+        let p = procs[idx];
+        if !visiting.insert(p.pid) {
+            return (0, p.cpu, p.mem_bytes, p.cpu_time_ms);
+        }
+        let mut count = 0usize;
+        let mut sum_cpu = p.cpu;
+        let mut sum_mem = p.mem_bytes;
+        let mut sum_time = p.cpu_time_ms;
+        if let Some(ch) = children.get(&p.pid) {
+            for &ci in ch {
+                let (cc, cpu, mem, t) = compute_rollup(ci, procs, children, memo, visiting);
+                count += 1 + cc;
+                sum_cpu += cpu;
+                sum_mem = sum_mem.saturating_add(mem);
+                sum_time = sum_time.saturating_add(t);
+            }
+        }
+        visiting.remove(&p.pid);
+        let r = (count, sum_cpu, sum_mem, sum_time);
+        memo.insert(idx, r);
+        r
+    }
+
+    let mut memo: HashMap<usize, Rollup> = HashMap::with_capacity(procs.len());
+    let mut visiting = HashSet::new();
+    for i in 0..procs.len() {
+        compute_rollup(i, procs, &children, &mut memo, &mut visiting);
+    }
+
+    let sort_indices = |list: &mut Vec<usize>| {
+        list.sort_by(|&ai, &bi| {
+            let a = procs[ai];
+            let b = procs[bi];
+            let (ac, am, at) = if collapsed.contains(&a.pid) {
+                let r = memo.get(&ai).copied().unwrap_or((0, a.cpu, a.mem_bytes, a.cpu_time_ms));
+                (r.1, r.2, r.3)
+            } else {
+                (a.cpu, a.mem_bytes, a.cpu_time_ms)
+            };
+            let (bc, bm, bt) = if collapsed.contains(&b.pid) {
+                let r = memo.get(&bi).copied().unwrap_or((0, b.cpu, b.mem_bytes, b.cpu_time_ms));
+                (r.1, r.2, r.3)
+            } else {
+                (b.cpu, b.mem_bytes, b.cpu_time_ms)
+            };
+            compare_metrics(
+                ac, am, at, &a.user, a.pid, bc, bm, bt, &b.user, b.pid, sort_key, sort_desc,
+            )
+        });
+    };
+
+    sort_indices(&mut roots);
+    for ch in children.values_mut() {
+        sort_indices(ch);
+    }
+
+    struct EmitCtx<'a, 'b> {
+        procs: &'b [&'a ProcInfo],
+        children: &'b HashMap<u32, Vec<usize>>,
+        collapsed: &'b HashSet<u32>,
+        memo: &'b HashMap<usize, Rollup>,
+        out: Vec<ProcRow<'a>>,
+        emitted: HashSet<u32>,
+    }
+
+    fn emit(ctx: &mut EmitCtx<'_, '_>, idx: usize, prefix: &str, is_root: bool, is_last: bool) {
+        let p = ctx.procs[idx];
+        if !ctx.emitted.insert(p.pid) {
+            return;
+        }
+        let tree_prefix = if is_root {
+            String::new()
+        } else if is_last {
+            format!("{prefix}└─ ")
+        } else {
+            format!("{prefix}├─ ")
+        };
+        let has_children = ctx.children.get(&p.pid).is_some_and(|v| !v.is_empty());
+        let is_collapsed = has_children && ctx.collapsed.contains(&p.pid);
+        let (child_count, eff_cpu, eff_mem, eff_time_ms) = if is_collapsed {
+            ctx.memo
+                .get(&idx)
+                .copied()
+                .unwrap_or((0, p.cpu, p.mem_bytes, p.cpu_time_ms))
+        } else {
+            let cnt = ctx.memo.get(&idx).map(|r| r.0).unwrap_or(0);
+            (cnt, p.cpu, p.mem_bytes, p.cpu_time_ms)
+        };
+        ctx.out.push(ProcRow {
+            proc: p,
+            tree_prefix,
+            collapsed: has_children.then_some(is_collapsed),
+            child_count,
+            eff_cpu,
+            eff_mem,
+            eff_time_ms,
+        });
+        if has_children && !is_collapsed {
+            let child_prefix = if is_root {
+                String::new()
+            } else if is_last {
+                format!("{prefix}   ")
+            } else {
+                format!("{prefix}│  ")
+            };
+            if let Some(ch) = ctx.children.get(&p.pid) {
+                let len = ch.len();
+                for (pos, &ci) in ch.iter().enumerate() {
+                    emit(ctx, ci, &child_prefix, false, pos + 1 == len);
+                }
+            }
+        }
+    }
+
+    let mut ctx = EmitCtx {
+        procs,
+        children: &children,
+        collapsed,
+        memo: &memo,
+        out: Vec::with_capacity(procs.len()),
+        emitted: HashSet::with_capacity(procs.len()),
+    };
+    let root_len = roots.len();
+    for (pos, ri) in roots.into_iter().enumerate() {
+        emit(&mut ctx, ri, "", true, pos + 1 == root_len);
+    }
+    ctx.out
+}
+
+fn build_detail(procs: &[ProcInfo], target: u32, ports: Vec<u16>) -> Option<ProcDetail> {
     let p = procs.iter().find(|p| p.pid == target)?;
     let parent_name = procs
         .iter()
@@ -545,8 +803,10 @@ fn build_detail(procs: &[ProcInfo], target: u32) -> Option<ProcDetail> {
         Some((r, w)) => (Some(r), Some(w)),
         None => (None, None),
     };
+    let (cwd, cwd_raw) = read_cwd_pair(target);
     Some(ProcDetail {
         pid: p.pid,
+        ppid: p.ppid,
         name: p.name.clone(),
         status: p.status.to_string(),
         run_time_secs: p.run_time_secs,
@@ -559,7 +819,9 @@ fn build_detail(procs: &[ProcInfo], target: u32) -> Option<ProcDetail> {
         mem_bytes: p.mem_bytes,
         full_cmd: p.full_cmd.clone(),
         exe_path: read_exe_path(target),
-        cwd: read_cwd(target),
+        cwd,
+        cwd_raw,
+        ports,
         alive: true,
     })
 }
@@ -573,11 +835,29 @@ pub struct ProcessState {
     pub selected: usize,
     pub scroll: Cell<usize>,
     pub table_rect: Cell<Rect>,
+    pub user_col_x: Cell<u16>,
+    pub time_col_x: Cell<u16>,
     pub cpu_col_x: Cell<u16>,
     pub mem_col_x: Cell<u16>,
+    pub parent_rect: Cell<Rect>,
+    pub cmd_row_rect: Cell<Rect>,
+    pub exe_row_rect: Cell<Rect>,
+    pub cwd_row_rect: Cell<Rect>,
+    pub overview_rect: Cell<Rect>,
+    pub overview_scroll: Cell<usize>,
     pub filter: String,
     pub filter_mode: bool,
-    pub sort_mem: bool,
+    pub sort_key: SortKey,
+    pub sort_desc: bool,
+    pub paused: bool,
+    paused_flag: Arc<AtomicBool>,
+    pub follow_pid: Option<u32>,
+    pub only_mine: bool,
+    pub current_user: String,
+    pub tree_mode: bool,
+    pub collapsed: HashSet<u32>,
+    pub inspect_field: InspectField,
+    pub inspect_hscroll: usize,
     pub confirm_kill: Option<(u32, String)>,
     notice: Option<(String, bool, Instant)>,
     wake_seq: Arc<AtomicU64>,
@@ -596,18 +876,45 @@ impl ProcessState {
         let insp_c = insp_pid_arc.clone();
         let wake_seq = Arc::new(AtomicU64::new(0));
         let wake_c = wake_seq.clone();
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let paused_c = paused_flag.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut users = UserCache::new();
             let mut cmd_cache: HashMap<u32, CmdCacheEntry> = HashMap::new();
             let mut last_inspected = NO_PID;
             let mut last_wake = wake_c.load(Ordering::Relaxed);
+            let mut cached_ports_pid = NO_PID;
+            let mut cached_ports: Vec<u16> = Vec::new();
+            let mut ticks_since_ports = 0u8;
+
+            let mut fetch_ports = |target: u32| -> Vec<u16> {
+                if target == NO_PID {
+                    cached_ports_pid = NO_PID;
+                    cached_ports.clear();
+                    ticks_since_ports = 0;
+                    return Vec::new();
+                }
+                if target != cached_ports_pid || ticks_since_ports >= 2 {
+                    cached_ports_pid = target;
+                    cached_ports = read_listening_ports(target);
+                    ticks_since_ports = 0;
+                } else {
+                    ticks_since_ports += 1;
+                }
+                cached_ports.clone()
+            };
 
             // Collect and send an initial snapshot immediately on startup.
             if let Some(v) = collect_snapshot(&mut cmd_cache, &mut users) {
                 let target = insp_c.load(Ordering::Relaxed);
                 last_inspected = target;
-                let detail = (target != NO_PID).then(|| build_detail(&v, target)).flatten();
+                let detail = (target != NO_PID)
+                    .then(|| {
+                        let ports = fetch_ports(target);
+                        build_detail(&v, target, ports)
+                    })
+                    .flatten();
                 if tx.send((v, detail)).is_err() {
                     return;
                 }
@@ -615,7 +922,14 @@ impl ProcessState {
 
             while rc.load(Ordering::Relaxed) {
                 let mut waited = 0u64;
-                while waited < ic.load(Ordering::Relaxed).max(500) && rc.load(Ordering::Relaxed) {
+                while rc.load(Ordering::Relaxed) {
+                    if paused_c.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    if waited >= ic.load(Ordering::Relaxed).max(500) {
+                        break;
+                    }
                     if insp_c.load(Ordering::Relaxed) != last_inspected
                         || wake_c.load(Ordering::Relaxed) != last_wake
                     {
@@ -638,7 +952,12 @@ impl ProcessState {
                 };
                 let target = insp_c.load(Ordering::Relaxed);
                 last_inspected = target;
-                let detail = (target != NO_PID).then(|| build_detail(&v, target)).flatten();
+                let detail = (target != NO_PID)
+                    .then(|| {
+                        let ports = fetch_ports(target);
+                        build_detail(&v, target, ports)
+                    })
+                    .flatten();
                 if tx.send((v, detail)).is_err() {
                     break;
                 }
@@ -653,11 +972,29 @@ impl ProcessState {
             selected: 0,
             scroll: Cell::new(0),
             table_rect: Cell::new(Rect::default()),
+            user_col_x: Cell::new(0),
+            time_col_x: Cell::new(0),
             cpu_col_x: Cell::new(0),
             mem_col_x: Cell::new(0),
+            parent_rect: Cell::new(Rect::default()),
+            cmd_row_rect: Cell::new(Rect::default()),
+            exe_row_rect: Cell::new(Rect::default()),
+            cwd_row_rect: Cell::new(Rect::default()),
+            overview_rect: Cell::new(Rect::default()),
+            overview_scroll: Cell::new(0),
             filter: String::new(),
             filter_mode: false,
-            sort_mem: false,
+            sort_key: SortKey::Cpu,
+            sort_desc: true,
+            paused: false,
+            paused_flag,
+            follow_pid: None,
+            only_mine: false,
+            current_user: current_username(),
+            tree_mode: false,
+            collapsed: HashSet::new(),
+            inspect_field: InspectField::Cmd,
+            inspect_hscroll: 0,
             confirm_kill: None,
             notice: None,
             wake_seq,
@@ -675,13 +1012,192 @@ impl ProcessState {
         self.running.store(false, Ordering::Relaxed);
     }
 
-    pub fn sort_now(&mut self) {
-        if self.sort_mem {
-            self.procs.sort_by_key(|p| std::cmp::Reverse(p.mem_bytes));
-        } else {
-            self.procs
-                .sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+    pub fn sort_label(&self) -> &'static str {
+        match self.sort_key {
+            SortKey::Cpu => "CPU",
+            SortKey::Mem => "MEM",
+            SortKey::Time => "TIME",
+            SortKey::User => "USER",
         }
+    }
+
+    pub fn set_sort(&mut self, key: SortKey) {
+        if self.sort_key == key {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort_key = key;
+            self.sort_desc = !matches!(key, SortKey::User);
+        }
+        self.sort_now();
+    }
+
+    pub fn cycle_sort(&mut self) {
+        let next = match self.sort_key {
+            SortKey::Cpu => SortKey::Mem,
+            SortKey::Mem => SortKey::Time,
+            SortKey::Time => SortKey::User,
+            SortKey::User => SortKey::Cpu,
+        };
+        self.sort_key = next;
+        self.sort_desc = !matches!(next, SortKey::User);
+        self.sort_now();
+    }
+
+    pub fn sort_now(&mut self) {
+        let key = self.sort_key;
+        let desc = self.sort_desc;
+        self.procs.sort_by(|a, b| {
+            compare_metrics(
+                a.cpu,
+                a.mem_bytes,
+                a.cpu_time_ms,
+                &a.user,
+                a.pid,
+                b.cpu,
+                b.mem_bytes,
+                b.cpu_time_ms,
+                &b.user,
+                b.pid,
+                key,
+                desc,
+            )
+        });
+        self.sync_follow();
+    }
+
+    fn sync_follow(&mut self) {
+        if let Some(pid) = self.follow_pid
+            && let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid)
+        {
+            self.selected = pos;
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        self.paused_flag.store(self.paused, Ordering::Relaxed);
+        if !self.paused {
+            self.wake_seq.fetch_add(1, Ordering::Relaxed);
+            self.set_notice("Resumed", false);
+        }
+    }
+
+    pub fn toggle_follow(&mut self) {
+        if self.follow_pid.is_some() {
+            self.follow_pid = None;
+            self.set_notice("Follow off", false);
+        } else if let Some((pid, name)) = self.selected_proc().map(|p| (p.pid, p.name.clone())) {
+            self.follow_pid = Some(pid);
+            self.set_notice(format!("Following {name} ({pid})"), false);
+        }
+    }
+
+    pub fn toggle_only_mine(&mut self) {
+        let keep_pid = self.follow_pid.or_else(|| self.selected_proc().map(|p| p.pid));
+        self.only_mine = !self.only_mine;
+        self.selected = 0;
+        if let Some(pid) = keep_pid
+            && let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid)
+        {
+            self.selected = pos;
+        }
+        let msg = if self.only_mine {
+            format!("Filter: only {}", self.current_user)
+        } else {
+            "Filter: all users".to_string()
+        };
+        self.set_notice(msg, false);
+    }
+
+    pub fn toggle_tree(&mut self) {
+        let keep_pid = self.selected_proc().map(|p| p.pid);
+        self.tree_mode = !self.tree_mode;
+        if let Some(pid) = keep_pid
+            && let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid)
+        {
+            self.selected = pos;
+        } else {
+            self.selected = self.selected.min(self.view_len().saturating_sub(1));
+        }
+        let msg = if self.tree_mode {
+            "Tree view (←/→ collapse/expand)"
+        } else {
+            "List view"
+        };
+        self.set_notice(msg, false);
+    }
+
+    pub fn toggle_collapse_pid(&mut self, pid: u32) {
+        if !self.collapsed.remove(&pid) {
+            self.collapsed.insert(pid);
+        }
+        self.selected = self.selected.min(self.view_len().saturating_sub(1));
+    }
+
+    pub fn collapse_selected(&mut self) {
+        if !self.tree_mode {
+            return;
+        }
+        let (pid, ppid, collapsed) = {
+            let rows = self.rows();
+            let Some(row) = rows.get(self.selected) else {
+                return;
+            };
+            (row.proc.pid, row.proc.ppid, row.collapsed)
+        };
+        if collapsed == Some(false) {
+            self.collapsed.insert(pid);
+        } else if ppid > 0
+            && let Some(pos) = self.rows().iter().position(|r| r.proc.pid == ppid)
+        {
+            self.selected = pos;
+        }
+    }
+
+    pub fn expand_selected(&mut self) {
+        if !self.tree_mode {
+            return;
+        }
+        let (pid, collapsed) = {
+            let rows = self.rows();
+            let Some(row) = rows.get(self.selected) else {
+                return;
+            };
+            (row.proc.pid, row.collapsed)
+        };
+        if collapsed == Some(true) {
+            self.collapsed.remove(&pid);
+        }
+    }
+
+    pub fn cycle_inspect_field(&mut self) {
+        let has_exe = self.inspected.as_ref().is_some_and(|d| {
+            d.exe_path
+                .as_deref()
+                .is_some_and(|exe| !exe.is_empty() && !d.full_cmd.starts_with(exe))
+        });
+        self.inspect_field = match self.inspect_field {
+            InspectField::Cmd => {
+                if has_exe {
+                    InspectField::Exe
+                } else {
+                    InspectField::Cwd
+                }
+            }
+            InspectField::Exe => InspectField::Cwd,
+            InspectField::Cwd => InspectField::Cmd,
+        };
+        self.inspect_hscroll = 0;
+    }
+
+    pub fn set_inspect_field(&mut self, field: InspectField) {
+        self.inspect_field = field;
+        self.inspect_hscroll = 0;
+    }
+
+    pub fn scroll_inspect_x(&mut self, delta: isize) {
+        let next = self.inspect_hscroll as isize + delta;
+        self.inspect_hscroll = next.max(0) as usize;
     }
 
     pub fn history(&self, pid: u32) -> &[f32] {
@@ -693,7 +1209,7 @@ impl ProcessState {
     }
 
     pub fn selected_proc(&self) -> Option<&ProcInfo> {
-        self.view().get(self.selected).copied()
+        self.rows().get(self.selected).map(|r| r.proc)
     }
 
     pub fn active_notice(&self) -> Option<(&str, bool)> {
@@ -746,16 +1262,36 @@ impl ProcessState {
     }
 
     pub fn copy_selected(&mut self) {
-        let Some((pid, name, full_cmd)) = self
-            .selected_proc()
-            .map(|p| (p.pid, p.name.clone(), p.full_cmd.clone()))
-        else {
-            return;
-        };
-        let text = if !full_cmd.is_empty() {
-            full_cmd
+        let (text, label) = if let Some(ref d) = self.inspected {
+            match self.inspect_field {
+                InspectField::Cmd => (d.full_cmd.clone(), "Copied CMD"),
+                InspectField::Exe => (
+                    d.exe_path
+                        .clone()
+                        .unwrap_or_else(|| d.full_cmd.clone()),
+                    "Copied EXE",
+                ),
+                InspectField::Cwd => match d.cwd_raw.clone() {
+                    Some(cwd) => (cwd, "Copied CWD"),
+                    None => {
+                        self.set_notice("CWD unavailable", true);
+                        return;
+                    }
+                },
+            }
         } else {
-            read_exe_path(pid).unwrap_or(name)
+            let Some((pid, name, full_cmd)) = self
+                .selected_proc()
+                .map(|p| (p.pid, p.name.clone(), p.full_cmd.clone()))
+            else {
+                return;
+            };
+            let t = if !full_cmd.is_empty() {
+                full_cmd
+            } else {
+                read_exe_path(pid).unwrap_or(name)
+            };
+            (t, "Copied command to clipboard")
         };
         let ok = Command::new("/usr/bin/pbcopy")
             .stdin(Stdio::piped())
@@ -770,13 +1306,33 @@ impl ProcessState {
             })
             .is_ok_and(|s| s.success());
         if ok {
-            self.set_notice("Copied command to clipboard", false);
+            self.set_notice(label, false);
         } else {
             self.set_notice("Clipboard copy failed", true);
         }
     }
 
     pub fn reveal_selected_in_finder(&mut self) {
+        if let Some(ref d) = self.inspected
+            && self.inspect_field == InspectField::Cwd
+        {
+            let Some(dir) = d.cwd_raw.clone().filter(|p| Path::new(p).exists()) else {
+                self.set_notice("CWD unavailable", true);
+                return;
+            };
+            let ok = Command::new("/usr/bin/open")
+                .arg(&dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok();
+            if ok {
+                self.set_notice("Opened CWD in Finder", false);
+            } else {
+                self.set_notice("Failed to open Finder", true);
+            }
+            return;
+        }
         let Some(pid) = self.selected_proc().map(|p| p.pid) else {
             return;
         };
@@ -797,13 +1353,12 @@ impl ProcessState {
         }
     }
 
-    pub fn toggle_inspect_selected(&mut self) {
-        let Some(p) = self.view().get(self.selected).copied().cloned() else {
+    pub fn inspect_pid(&mut self, pid: u32) {
+        let Some(p) = self.procs.iter().find(|p| p.pid == pid).cloned() else {
             return;
         };
-        if self.inspected.as_ref().is_some_and(|d| d.pid == p.pid) {
-            self.close_inspector();
-            return;
+        if let Some(pos) = self.rows().iter().position(|r| r.proc.pid == pid) {
+            self.selected = pos;
         }
         self.inspected_cpu_hist = self.history(p.pid).to_vec();
         let parent_name = self
@@ -816,8 +1371,10 @@ impl ProcessState {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
         };
+        let (cwd, cwd_raw) = read_cwd_pair(p.pid);
         self.inspected = Some(ProcDetail {
             pid: p.pid,
+            ppid: p.ppid,
             name: p.name,
             status: p.status.to_string(),
             run_time_secs: p.run_time_secs,
@@ -830,16 +1387,69 @@ impl ProcessState {
             mem_bytes: p.mem_bytes,
             full_cmd: p.full_cmd,
             exe_path: read_exe_path(p.pid),
-            cwd: read_cwd(p.pid),
+            cwd,
+            cwd_raw,
+            ports: Vec::new(),
             alive: true,
         });
+        self.follow_pid = Some(p.pid);
+        self.inspect_field = InspectField::Cmd;
+        self.inspect_hscroll = 0;
         self.inspected_pid.store(p.pid, Ordering::Relaxed);
+    }
+
+    pub fn toggle_inspect_selected(&mut self) {
+        let Some(pid) = self.selected_proc().map(|p| p.pid) else {
+            return;
+        };
+        if self.inspected.as_ref().is_some_and(|d| d.pid == pid) {
+            self.close_inspector();
+            return;
+        }
+        self.inspect_pid(pid);
+    }
+
+    pub fn inspect_parent(&mut self) {
+        let ppid = self
+            .inspected
+            .as_ref()
+            .map(|d| d.ppid)
+            .or_else(|| self.selected_proc().map(|p| p.ppid))
+            .unwrap_or(0);
+        if ppid == 0 || !self.procs.iter().any(|p| p.pid == ppid) {
+            self.set_notice("Parent process not found", true);
+            return;
+        }
+        if let Some(parent) = self.procs.iter().find(|p| p.pid == ppid)
+            && self.only_mine
+            && parent.user != self.current_user
+        {
+            self.only_mine = false;
+        }
+        // Expand any collapsed ancestors so the parent becomes visible in tree mode.
+        let mut cur = ppid;
+        let mut guard = 0usize;
+        while cur > 0 && guard < 64 {
+            guard += 1;
+            self.collapsed.remove(&cur);
+            if let Some(next) = self.procs.iter().find(|p| p.pid == cur).map(|p| p.ppid) {
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        self.inspect_pid(ppid);
     }
 
     pub fn close_inspector(&mut self) {
         self.inspected_pid.store(NO_PID, Ordering::Relaxed);
         self.inspected = None;
         self.inspected_cpu_hist.clear();
+        self.follow_pid = None;
+        self.inspect_hscroll = 0;
     }
 
     pub fn poll(&mut self) {
@@ -847,10 +1457,14 @@ impl ProcessState {
         while let Ok(msg) = self.rx.try_recv() {
             latest = Some(msg);
         }
+        if self.paused {
+            return;
+        }
         if let Some((v, detail)) = latest {
             self.procs = v;
             let active: HashSet<u32> = self.procs.iter().map(|p| p.pid).collect();
             self.cpu_hist.retain(|pid, _| active.contains(pid));
+            self.collapsed.retain(|pid| active.contains(pid));
             for p in &self.procs {
                 let hist = self
                     .cpu_hist
@@ -887,38 +1501,52 @@ impl ProcessState {
             }
 
             self.sort_now();
+            self.sync_follow();
             self.selected = self.selected.min(self.view_len().saturating_sub(1));
         }
     }
 
     pub fn view(&self) -> Vec<&ProcInfo> {
-        if self.filter.is_empty() {
-            return self.procs.iter().collect();
-        }
-        let q = self.filter.to_lowercase();
+        let q = (!self.filter.is_empty()).then(|| self.filter.to_lowercase());
         self.procs
             .iter()
             .filter(|p| {
-                p.name.to_lowercase().contains(&q)
-                    || p.args.to_lowercase().contains(&q)
-                    || p.user.to_lowercase().contains(&q)
+                if self.only_mine && p.user != self.current_user {
+                    return false;
+                }
+                match q.as_deref() {
+                    Some(q) => {
+                        p.name.to_lowercase().contains(q)
+                            || p.args.to_lowercase().contains(q)
+                            || p.user.to_lowercase().contains(q)
+                    }
+                    None => true,
+                }
             })
             .collect()
     }
 
-    pub fn view_len(&self) -> usize {
-        if self.filter.is_empty() {
-            return self.procs.len();
+    pub fn rows(&self) -> Vec<ProcRow<'_>> {
+        let filtered = self.view();
+        if !self.tree_mode {
+            return filtered
+                .into_iter()
+                .map(|p| ProcRow {
+                    proc: p,
+                    tree_prefix: String::new(),
+                    collapsed: None,
+                    child_count: 0,
+                    eff_cpu: p.cpu,
+                    eff_mem: p.mem_bytes,
+                    eff_time_ms: p.cpu_time_ms,
+                })
+                .collect();
         }
-        let q = self.filter.to_lowercase();
-        self.procs
-            .iter()
-            .filter(|p| {
-                p.name.to_lowercase().contains(&q)
-                    || p.args.to_lowercase().contains(&q)
-                    || p.user.to_lowercase().contains(&q)
-            })
-            .count()
+        build_tree_rows(&filtered, &self.collapsed, self.sort_key, self.sort_desc)
+    }
+
+    pub fn view_len(&self) -> usize {
+        self.rows().len()
     }
 
     pub fn move_sel(&mut self, delta: isize) {
@@ -1054,5 +1682,99 @@ mod tests {
             "/opt/homebrew/bin"
         );
         assert_eq!(shorten_home("/Users/palmachris7/Projects", None), "/Users/palmachris7/Projects");
+    }
+
+    #[test]
+    fn parse_lsof_ports_extracts_unique_sorted_ports() {
+        let sample = "p679\nf33\nn*:7000\nf34\nn*:7000\nn127.0.0.1:3000\nn[::1]:3000\nn*:5000\n";
+        assert_eq!(parse_lsof_ports(sample), vec![3000, 5000, 7000]);
+        assert_eq!(parse_lsof_ports(""), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn build_tree_rows_rolls_up_collapsed_family_metrics() {
+        let parent = ProcInfo {
+            pid: 100,
+            ppid: 1,
+            name: "Code".into(),
+            args: String::new(),
+            full_cmd: "Code".into(),
+            user: "me".into(),
+            status: "Sleeping",
+            run_time_secs: 60,
+            cpu_time_ms: 1000,
+            cpu: 1.5,
+            mem_bytes: 100,
+        };
+        let c1 = ProcInfo {
+            pid: 101,
+            ppid: 100,
+            name: "Helper A".into(),
+            args: String::new(),
+            full_cmd: "Helper A".into(),
+            user: "me".into(),
+            status: "Sleeping",
+            run_time_secs: 50,
+            cpu_time_ms: 2000,
+            cpu: 3.0,
+            mem_bytes: 250,
+        };
+        let c2 = ProcInfo {
+            pid: 102,
+            ppid: 100,
+            name: "Helper B".into(),
+            args: String::new(),
+            full_cmd: "Helper B".into(),
+            user: "me".into(),
+            status: "Sleeping",
+            run_time_secs: 50,
+            cpu_time_ms: 500,
+            cpu: 0.5,
+            mem_bytes: 150,
+        };
+        let list = vec![&parent, &c1, &c2];
+
+        let expanded = build_tree_rows(&list, &HashSet::new(), SortKey::Cpu, true);
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[0].collapsed, Some(false));
+        assert_eq!(expanded[0].eff_cpu, 1.5);
+        assert_eq!(expanded[1].proc.pid, 101);
+        assert_eq!(expanded[1].tree_prefix, "├─ ");
+        assert_eq!(expanded[2].proc.pid, 102);
+        assert_eq!(expanded[2].tree_prefix, "└─ ");
+
+        let mut collapsed_set = HashSet::new();
+        collapsed_set.insert(100);
+        let collapsed = build_tree_rows(&list, &collapsed_set, SortKey::Cpu, true);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0].collapsed, Some(true));
+        assert_eq!(collapsed[0].child_count, 2);
+        assert_eq!(collapsed[0].eff_cpu, 5.0);
+        assert_eq!(collapsed[0].eff_mem, 500);
+        assert_eq!(collapsed[0].eff_time_ms, 3500);
+    }
+
+    #[test]
+    fn compare_metrics_supports_all_sort_keys_and_direction() {
+        assert_eq!(
+            compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::Cpu, true),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::Mem, true),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::Time, true),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::User, false),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_metrics(1.0, 200, 10, "root", 1, 2.0, 100, 20, "alice", 2, SortKey::User, true),
+            std::cmp::Ordering::Less
+        );
     }
 }
